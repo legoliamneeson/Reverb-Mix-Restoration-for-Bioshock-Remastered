@@ -52,10 +52,12 @@ typedef struct {
     volatile int pos_valid;
     float cur_sx, cur_sy, cur_sz;
     int cur_init;
+    int primed;
 } AtmosObjBuf;
 
 static float g_bed_ring[ATMOS_RING_FRAMES * ATMOS_BED_IN_CH];
 static volatile LONG g_bed_wr, g_bed_rd;
+static int g_bed_primed;
 static float g_top_dly[4][ATMOS_TOP_DLY];
 static int g_top_wp[4];
 static float g_top_hpf_x1[4], g_top_hpf_y1[4];
@@ -85,14 +87,9 @@ static void alog(const char *fmt, ...)
 void atmos_push_bed(const float *interleaved, unsigned frames, int nch)
 {
     unsigned f;
-    LONG wr, rd, avail;
+    LONG wr;
     if (!g_active || !interleaved || frames == 0 || nch <= 0) return;
     wr = g_bed_wr;
-    rd = g_bed_rd;
-    avail = wr - rd;
-    if (avail > (ATMOS_RING_FRAMES / 2)) {
-        g_bed_rd = wr - (ATMOS_RING_FRAMES / 4);
-    }
     for (f = 0; f < frames; f++) {
         unsigned idx = (unsigned)(wr & ATMOS_RING_MASK) * ATMOS_BED_IN_CH;
         const float *src = interleaved + (size_t)f * (size_t)nch;
@@ -110,7 +107,7 @@ void atmos_push_obj(int slot, const float *in, unsigned frames, int stride,
 {
     AtmosObjBuf *o;
     unsigned f;
-    LONG wr, rd, avail;
+    LONG wr;
     if (!g_active || slot < 0 || slot >= g_max_dyn || !in || frames == 0 || stride <= 0) return;
     o = &g_objs[slot];
     if (valid) {
@@ -118,11 +115,6 @@ void atmos_push_obj(int slot, const float *in, unsigned frames, int stride,
         o->pos_valid = 1;
     }
     wr = o->wr;
-    rd = o->rd;
-    avail = wr - rd;
-    if (avail > (ATMOS_RING_FRAMES / 2)) {
-        o->rd = wr - (ATMOS_RING_FRAMES / 4);
-    }
     for (f = 0; f < frames; f++) {
         o->ring[wr & ATMOS_RING_MASK] = in[(size_t)f * (size_t)stride];
         wr++;
@@ -261,6 +253,18 @@ static DWORD WINAPI atmos_thread(LPVOID unused)
             LONG rd = g_bed_rd;
             LONG wr = g_bed_wr;
             LONG avail = wr - rd;
+            if (!g_bed_primed) {
+                if (avail >= 1536) g_bed_primed = 1;
+                else avail = 0;
+            }
+            if (avail > (ATMOS_RING_FRAMES / 2)) {
+                rd = wr - 2048;
+                avail = wr - rd;
+            }
+            if (g_bed_primed && avail < (LONG)frames) {
+                g_bed_primed = 0;
+                avail = 0;
+            }
             UINT32 copy = (avail > 0) ? ((UINT32)avail < frames ? (UINT32)avail : frames) : 0;
 
             for (c = 0; c < ATMOS_BED_CH; c++) {
@@ -292,11 +296,11 @@ static DWORD WINAPI atmos_thread(LPVOID unused)
                             else if (t == 1) s = g_bed_ring[idx + 1] + 0.35f * g_bed_ring[idx + 7]; /* FR + SR */
                             else if (t == 2) s = g_bed_ring[idx + 4] + 0.50f * g_bed_ring[idx + 6]; /* BL + SL */
                             else             s = g_bed_ring[idx + 5] + 0.50f * g_bed_ring[idx + 7]; /* BR + SR */
-                            /* 1st-order HPF (~280 Hz @ 48 kHz: alpha = 0.964) */
-                            float hp = 0.964f * (y1 + s - x1);
+                            /* 1st-order HPF (~260 Hz @ 48 kHz: alpha = 0.967) + 0.55 gain for up-firing Atmos height speakers */
+                            float hp = 0.967f * (y1 + s - x1);
                             x1 = s; y1 = hp;
                             g_top_dly[t][wp] = hp;
-                            dst[f] = g_top_dly[t][(wp - dly) & ATMOS_TOP_MASK] * 0.28f;
+                            dst[f] = g_top_dly[t][(wp - dly) & ATMOS_TOP_MASK] * 0.55f;
                             wp = (wp + 1) & ATMOS_TOP_MASK;
                         }
                         g_top_wp[t] = wp;
@@ -317,6 +321,14 @@ static DWORD WINAPI atmos_thread(LPVOID unused)
             LONG rd = o->rd;
             LONG wr = o->wr;
             LONG avail = wr - rd;
+            if (!o->primed) {
+                if (avail >= 1536) o->primed = 1;
+                else avail = 0;
+            }
+            if (avail > (ATMOS_RING_FRAMES / 2)) {
+                rd = wr - 2048;
+                avail = wr - rd;
+            }
 
             if (avail > 0) {
                 dyn_idle[i] = 0;
@@ -370,6 +382,7 @@ static DWORD WINAPI atmos_thread(LPVOID unused)
                     dyn_idle[i] = 0;
                     o->cur_init = 0;
                     o->pos_valid = 0;
+                    o->primed = 0;
                 }
             }
         }

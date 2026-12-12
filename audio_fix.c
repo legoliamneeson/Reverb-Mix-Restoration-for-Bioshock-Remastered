@@ -605,26 +605,26 @@ static int __stdcall hrtf_dsp_read(DspState *st, float *in, float *out, unsigned
                     float dx = s->px - lp.x, dy = s->py - lp.y, dz = s->pz - lp.z;
                     float dist = sqrtf(dx * dx + dy * dy + dz * dz);
                     /* Smoothstep blend from front-center (dist<=45) to full 3D (dist>=110)
-                       on a 2.5m..6.0m sphere so Dolby Atmos pans smoothly without speaker snapping */
+                       on a crisp 1.2m..2.5m sphere + 1.8x vertical height boost for up-firing Atmos drivers */
                     float t = clampf((dist - 45.0f) / 65.0f, 0.0f, 1.0f);
                     t = t * t * (3.0f - 2.0f * t);
-                    float dm = clampf(dist * 0.02f, 2.5f, 6.0f);
+                    float dm = clampf(dist * 0.015f, 1.2f, 2.5f);
                     float scale = (dist > 1e-4f) ? (dm / dist) : 0.0f;
                     float tx = (dx * rx + dy * ry + dz * rz) * scale;
-                    float ty = (dx * lu.x + dy * lu.y + dz * lu.z) * scale;
+                    float ty = (dx * lu.x + dy * lu.y + dz * lu.z) * scale * 1.8f;
                     float tz = -(dx * lf.x + dy * lf.y + dz * lf.z) * scale;
                     sx = tx * t;
                     sy = ty * t;
-                    sz = -2.5f * (1.0f - t) + tz * t;
+                    sz = -1.5f * (1.0f - t) + tz * t;
                     valid = 1;
                 }
             }
         }
         atmos_push_obj(slot_idx, in, len, inch, sx, sy, sz, valid);
-        /* Keep a subtle (-15 dB) send into the zone reverb group so 3D Atmos objects
-           still excite Rapture's per-zone Freeverb + 7.1.4 overhead height bed */
+        /* Keep a light (-22 dB) send into the zone reverb group so 3D Atmos objects
+           stay crisp & pronounced while still exciting Rapture's Freeverb + 7.1.4 overhead bed */
         for (n = 0; n < len; n++) {
-            float rev = in[(size_t)n * (size_t)inch] * 0.18f;
+            float rev = in[(size_t)n * (size_t)inch] * 0.08f;
             float *po = out + (size_t)n * (size_t)outch;
             int c;
             po[0] = rev;
