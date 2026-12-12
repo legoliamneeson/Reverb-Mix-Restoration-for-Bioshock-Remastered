@@ -41,7 +41,7 @@
 #include <math.h>
 #include "spatial_atmos.h"
 
-#define BRAF_VERSION "1.3"
+#define BRAF_VERSION "1.4"
 #define WAIT_MS 120000
 
 /* ------------------------------------------------------------------ log */
@@ -186,9 +186,9 @@ static void load_config(void)
     cfg.min_radius = 0.0f;
     cfg.zone_fallback = 0;       /* som sem passagem ate o ouvinte fica mudo, como no original */
     cfg.zone_table = 1;
-    cfg.sw_channels = 0;
-    cfg.virt_channels = 0;
-    cfg.vorbis_codecs = 0;
+    cfg.sw_channels = 256;
+    cfg.virt_channels = 256;
+    cfg.vorbis_codecs = 128;
     cfg.log_samples = 0;
     cfg.log_maxdist = 800.0f;
 #ifdef BRAF_DIAG
@@ -527,6 +527,7 @@ typedef struct {
     void *ch;
     volatile float px, py, pz;
     volatile float pan_level;
+    float cur_gain;
     volatile int pos_valid;
     float dly[HRTF_DLY_N];
     int wpos;
@@ -620,7 +621,26 @@ static int __stdcall hrtf_dsp_read(DspState *st, float *in, float *out, unsigned
                 }
             }
         }
-        atmos_push_obj(slot_idx, in, len, inch, sx, sy, sz, valid);
+        {
+            /* Smoothly slew gain from 0.0 -> 1.0 on new sounds + tanhf soft-clip */
+            float cg = s->cur_gain;
+            float tmp[1024];
+            unsigned off = 0;
+            while (off < len) {
+                unsigned blk = len - off;
+                unsigned k;
+                if (blk > 1024) blk = 1024;
+                for (k = 0; k < blk; k++) {
+                    cg += (1.0f - cg) * 0.01f;
+                    float v = in[(size_t)(off + k) * (size_t)inch] * cg;
+                    if (v > 0.95f || v < -0.95f) v = tanhf(v);
+                    tmp[k] = v;
+                }
+                atmos_push_obj(slot_idx, tmp, blk, 1, sx, sy, sz, valid);
+                off += blk;
+            }
+            s->cur_gain = cg;
+        }
         /* Keep a light (-22 dB) send into the zone reverb group so 3D Atmos objects
            stay crisp & pronounced while still exciting Rapture's Freeverb + 7.1.4 overhead bed */
         for (n = 0; n < len; n++) {
@@ -828,6 +848,7 @@ static HrtfSlot *hrtf_acquire_slot(void *ch)
         slot->ch = ch;
         slot->pos_valid = 0;
         slot->pan_level = 1.0f;
+        slot->cur_gain = 0.0f;
         memset(slot->dly, 0, sizeof slot->dly);
         slot->shLx1 = slot->shLy1 = slot->shRx1 = slot->shRy1 = 0.0f;
         slot->bqLx1 = slot->bqLx2 = slot->bqLy1 = slot->bqLy2 = 0.0f;
