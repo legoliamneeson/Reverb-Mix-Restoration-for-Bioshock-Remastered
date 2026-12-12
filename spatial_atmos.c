@@ -367,7 +367,7 @@ static DWORD WINAPI atmos_thread(LPVOID unused)
                 }
                 if (copy > 0) InterlockedExchange(&o->rd, rd + (LONG)copy);
 
-                if (dyn_idle[i] > 15) {
+                if (dyn_idle[i] > 40) {
                     ISpatialAudioObject_SetEndOfStream(dyn_obj[i], 0);
                     ISpatialAudioObject_Release(dyn_obj[i]);
                     dyn_obj[i] = NULL;
