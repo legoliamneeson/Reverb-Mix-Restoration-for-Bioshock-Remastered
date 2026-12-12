@@ -62,6 +62,8 @@ static volatile LONG g_bed_wr, g_bed_rd;
 static int g_bed_primed;
 static float g_bed_last[ATMOS_BED_CH];
 static int g_bed_fadein[ATMOS_BED_CH];
+static LONG g_stat_bed_under, g_stat_bed_over, g_stat_obj_under;
+static DWORD g_stat_last_ms;
 static float g_top_dly[4][ATMOS_TOP_DLY];
 static int g_top_wp[4];
 static float g_top_hpf_x1[4], g_top_hpf_y1[4];
@@ -264,7 +266,10 @@ static DWORD WINAPI atmos_thread(LPVOID unused)
             if (avail > (ATMOS_RING_FRAMES / 2)) {
                 rd = wr - 2048;
                 avail = wr - rd;
+                g_stat_bed_over++;
+                for (c = 0; c < ATMOS_BED_CH; c++) g_bed_fadein[c] = 1;
             }
+            if (g_bed_primed && avail < (LONG)frames) g_stat_bed_under++;
             UINT32 copy = (avail > 0) ? ((UINT32)avail < frames ? (UINT32)avail : frames) : 0;
 
             for (c = 0; c < ATMOS_BED_CH; c++) {
@@ -337,7 +342,9 @@ static DWORD WINAPI atmos_thread(LPVOID unused)
             if (avail > (ATMOS_RING_FRAMES / 2)) {
                 rd = wr - 1536;
                 avail = wr - rd;
+                o->need_fadein = 1;
             }
+            if (dyn_obj[i] && avail > 0 && avail < (LONG)frames) g_stat_obj_under++;
 
             if (avail > 0) {
                 dyn_idle[i] = 0;
@@ -409,6 +416,17 @@ static DWORD WINAPI atmos_thread(LPVOID unused)
         }
 
         ISpatialAudioObjectRenderStream_EndUpdatingAudioObjects(stream);
+        {
+            DWORD now = GetTickCount();
+            if (now - g_stat_last_ms >= 5000) {
+                g_stat_last_ms = now;
+                if (g_stat_bed_under || g_stat_bed_over || g_stat_obj_under) {
+                    alog("[SpatialAtmos] stats (5s): bed_under=%ld bed_over=%ld obj_under=%ld",
+                         (long)g_stat_bed_under, (long)g_stat_bed_over, (long)g_stat_obj_under);
+                    g_stat_bed_under = g_stat_bed_over = g_stat_obj_under = 0;
+                }
+            }
+        }
     }
 
     ISpatialAudioObjectRenderStream_Stop(stream);
