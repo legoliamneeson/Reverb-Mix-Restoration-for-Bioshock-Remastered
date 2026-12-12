@@ -43,6 +43,8 @@ typedef struct {
     volatile LONG rd;
     volatile float sx, sy, sz;
     volatile int pos_valid;
+    float cur_sx, cur_sy, cur_sz;
+    int cur_init;
 } AtmosObjBuf;
 
 static float g_bed_ring[ATMOS_RING_FRAMES * ATMOS_BED_CH];
@@ -296,9 +298,19 @@ static DWORD WINAPI atmos_thread(LPVOID unused)
                 UINT32 copy = (avail > 0) ? ((UINT32)avail < frames ? (UINT32)avail : frames) : 0;
 
                 if (o->pos_valid) {
-                    ISpatialAudioObject_SetPosition(dyn_obj[i], o->sx, o->sy, o->sz);
+                    float tx = o->sx, ty = o->sy, tz = o->sz;
+                    if (!o->cur_init) {
+                        o->cur_sx = tx; o->cur_sy = ty; o->cur_sz = tz;
+                        o->cur_init = 1;
+                    } else {
+                        /* Smooth exponential slew (~30ms) so panning glides across speakers */
+                        o->cur_sx += (tx - o->cur_sx) * 0.25f;
+                        o->cur_sy += (ty - o->cur_sy) * 0.25f;
+                        o->cur_sz += (tz - o->cur_sz) * 0.25f;
+                    }
+                    ISpatialAudioObject_SetPosition(dyn_obj[i], o->cur_sx, o->cur_sy, o->cur_sz);
                 } else {
-                    ISpatialAudioObject_SetPosition(dyn_obj[i], 0.0f, 0.0f, -1.5f);
+                    ISpatialAudioObject_SetPosition(dyn_obj[i], 0.0f, 0.0f, -2.5f);
                 }
                 ISpatialAudioObject_SetVolume(dyn_obj[i], 1.0f);
 
@@ -319,6 +331,8 @@ static DWORD WINAPI atmos_thread(LPVOID unused)
                     ISpatialAudioObject_Release(dyn_obj[i]);
                     dyn_obj[i] = NULL;
                     dyn_idle[i] = 0;
+                    o->cur_init = 0;
+                    o->pos_valid = 0;
                 }
             }
         }

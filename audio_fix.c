@@ -604,17 +604,18 @@ static int __stdcall hrtf_dsp_read(DspState *st, float *in, float *out, unsigned
                     rx /= rl; ry /= rl; rz /= rl;
                     float dx = s->px - lp.x, dy = s->py - lp.y, dz = s->pz - lp.z;
                     float dist = sqrtf(dx * dx + dy * dy + dz * dz);
-                    if (dist < 45.0f) {
-                        sx = 0.0f; sy = 0.0f; sz = -1.5f;
-                    } else {
-                        /* Scale UE units (~2cm) to meters, clamped to [0.8m .. 15m] */
-                        float dm = clampf(dist * 0.02f, 0.8f, 15.0f);
-                        float scale = dm / dist;
-                        /* Windows Spatial Audio: right-handed (+X right, +Y up, -Z forward) */
-                        sx = (dx * rx + dy * ry + dz * rz) * scale;
-                        sy = (dx * lu.x + dy * lu.y + dz * lu.z) * scale;
-                        sz = -(dx * lf.x + dy * lf.y + dz * lf.z) * scale;
-                    }
+                    /* Smoothstep blend from front-center (dist<=45) to full 3D (dist>=110)
+                       on a 2.5m..6.0m sphere so Dolby Atmos pans smoothly without speaker snapping */
+                    float t = clampf((dist - 45.0f) / 65.0f, 0.0f, 1.0f);
+                    t = t * t * (3.0f - 2.0f * t);
+                    float dm = clampf(dist * 0.02f, 2.5f, 6.0f);
+                    float scale = (dist > 1e-4f) ? (dm / dist) : 0.0f;
+                    float tx = (dx * rx + dy * ry + dz * rz) * scale;
+                    float ty = (dx * lu.x + dy * lu.y + dz * lu.z) * scale;
+                    float tz = -(dx * lf.x + dy * lf.y + dz * lf.z) * scale;
+                    sx = tx * t;
+                    sy = ty * t;
+                    sz = -2.5f * (1.0f - t) + tz * t;
                     valid = 1;
                 }
             }
