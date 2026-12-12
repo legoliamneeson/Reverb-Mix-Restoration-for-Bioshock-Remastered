@@ -254,16 +254,12 @@ static DWORD WINAPI atmos_thread(LPVOID unused)
             LONG wr = g_bed_wr;
             LONG avail = wr - rd;
             if (!g_bed_primed) {
-                if (avail >= 1536) g_bed_primed = 1;
+                if (avail >= 1024) g_bed_primed = 1;
                 else avail = 0;
             }
             if (avail > (ATMOS_RING_FRAMES / 2)) {
-                rd = wr - 2048;
+                rd = wr - 1536;
                 avail = wr - rd;
-            }
-            if (g_bed_primed && avail < (LONG)frames) {
-                g_bed_primed = 0;
-                avail = 0;
             }
             UINT32 copy = (avail > 0) ? ((UINT32)avail < frames ? (UINT32)avail : frames) : 0;
 
@@ -321,12 +317,8 @@ static DWORD WINAPI atmos_thread(LPVOID unused)
             LONG rd = o->rd;
             LONG wr = o->wr;
             LONG avail = wr - rd;
-            if (!o->primed) {
-                if (avail >= 1536) o->primed = 1;
-                else avail = 0;
-            }
             if (avail > (ATMOS_RING_FRAMES / 2)) {
-                rd = wr - 2048;
+                rd = wr - 1536;
                 avail = wr - rd;
             }
 
