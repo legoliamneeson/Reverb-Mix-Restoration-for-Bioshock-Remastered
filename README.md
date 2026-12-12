@@ -4,7 +4,12 @@ A fork of [VictorFadel06/Reverb-Mix-Restoration-for-Bioshock-Remastered](https:/
 
 All original reverb, occlusion, and mix restoration work is credited to **VictorFadel06**. This fork adds surround-sound fixes for **Quad, 5.1, 7.1, and Dolby Atmos** setups where player gunshots and 2D sounds bleed into the rear speakers.
 
-## What's New in This Fork (v1.2)
+## What's New in This Fork (v1.3)
+
+### Windows Spatial Audio / Dolby Atmos 3D Objects for Soundbars (`SpatialAtmos=1`)
+- **True 3D `(x, y, z)` Dynamic Atmos Objects (with Vertical Height!):** Uses Windows' `ISpatialAudioClient` / `ISpatialAudioObjectRenderStream` API to route up to 16 simultaneous 3D mono game sounds as real dynamic spatial audio objects (including vertical height for up-firing Dolby Atmos soundbar/home theater drivers) while routing 2D sounds, music, UI, and overflow channels onto the **7.1 static bed**.
+- **Safe Auto-Fallback:** If Dolby Atmos for Home Theater / Windows Spatial Sound isn't active on your default output device (`GetMaxDynamicObjectCount == 0`), it automatically falls back to normal FMOD 7.1 output with zero disruption.
+- **Note:** Set `SpatialAtmos=1` in `BioshockRemasteredAudioFix.ini` when using a Dolby Atmos soundbar/AVR (with *Dolby Atmos for Home Theater* enabled in Windows Sound Settings).
 
 ### Per-Source 3D Spherical HRTF for Headphones (`HRTF=1`)
 - **True 3D Azimuth + Vertical Elevation:** Uses a pre-allocated 32-slot FMOD `ChannelGroup` DSP pool so every 3D mono source gets independent binaural HRTF processing before feeding into BioShock's per-zone Freeverb reverb.
@@ -41,8 +46,9 @@ All changes are made in memory at runtime; no game file is modified.
    HardwareMode=1
    SurroundFrontFix=1
    HRTF=0
+   SpatialAtmos=0
    ```
-   *(Set `HRTF=1` for headphones to enable per-source 3D spherical HRTF; keep `HRTF=0` for 5.1/7.1/Atmos soundbars and speakers.)*
+   *(Set `SpatialAtmos=1` for Dolby Atmos soundbars/AVRs with Windows Spatial Sound enabled; set `HRTF=1` for headphones; leave both `0` for standard 5.1/7.1 surround with `SurroundFrontFix=1`.)*
 3. *(Optional)* To generate a diagnostic log (`BioshockRemasteredAudioFix.log`), add:
    ```ini
    [Debug]

@@ -39,8 +39,9 @@
 #include <stdarg.h>
 #include <string.h>
 #include <math.h>
+#include "spatial_atmos.h"
 
-#define BRAF_VERSION "1.2"
+#define BRAF_VERSION "1.3"
 #define WAIT_MS 120000
 
 /* ------------------------------------------------------------------ log */
@@ -121,6 +122,7 @@ static struct {
     int spk_from_windows;    /* 1 = modo de alto-falantes pelo formato do Windows (como o FMOD 4.07) */
     int surround_front_fix;  /* 1 = impede som 2D e tiros 3D em dist=0 de vazarem para caixas traseiras em 5.1/7.1 */
     int hrtf_on;             /* 1 = HRTF 3D esferico por fonte (azimute + elevacao) para fones de ouvido */
+    int spatial_atmos;       /* 1 = Windows Spatial Audio / Dolby Atmos 3D dynamic objects + 7.1 bed (soundbars) */
 } cfg;
 
 static const char DEFAULT_INI[] =
@@ -138,7 +140,10 @@ static const char DEFAULT_INI[] =
 "SurroundFrontFix=1\r\n"
 "; 1 = per-source 3D spherical HRTF (azimuth + vertical elevation) for HEADPHONES\r\n"
 ";     (forces stereo binaural output; keep 0 for surround speakers / soundbars)\r\n"
-"HRTF=0\r\n";
+"HRTF=0\r\n"
+"; 1 = Windows Spatial Audio / Dolby Atmos 3D objects (with height!) + 7.1 bed\r\n"
+";     for Dolby Atmos soundbars/home theater (auto-falls back if Atmos inactive)\r\n"
+"SpatialAtmos=0\r\n";
 
 static float clampf(float v, float lo, float hi)
 {
@@ -166,7 +171,8 @@ static void load_config(void)
     }
     cfg.hw_mode = GetPrivateProfileIntW(L"Audio", L"HardwareMode", 1, ini) != 0;
     cfg.surround_front_fix = GetPrivateProfileIntW(L"Audio", L"SurroundFrontFix", 1, ini) != 0;
-    cfg.hrtf_on = GetPrivateProfileIntW(L"Audio", L"HRTF", 0, ini) != 0;
+    cfg.spatial_atmos = GetPrivateProfileIntW(L"Audio", L"SpatialAtmos", 0, ini) != 0;
+    cfg.hrtf_on = cfg.spatial_atmos ? 0 : (GetPrivateProfileIntW(L"Audio", L"HRTF", 0, ini) != 0);
 
     /* Valores fixos: comportamento do BioShock original (sem opcoes) */
     cfg.reverb_on = 1;
@@ -533,7 +539,28 @@ typedef struct {
 static HrtfSlot g_hrtf[HRTF_SLOTS];
 static CRITICAL_SECTION g_hrtf_cs;
 static volatile int g_hrtf_ready;
+static volatile int g_atmos_on;
+static int g_pool_slots = HRTF_SLOTS;
 static int g_hrtf_init_idx;
+
+static int __stdcall atmos_bed_dsp_read(DspState *st, float *in, float *out, unsigned len, int inch, int outch)
+{
+    (void)st;
+    if (g_atmos_on && atmos_is_active()) {
+        atmos_push_bed(in, len, inch);
+        if (len > 0 && outch > 0)
+            memset(out, 0, (size_t)len * (size_t)outch * sizeof(float));
+        return 0;
+    }
+    if (in != out && len > 0 && outch > 0)
+        memcpy(out, in, (size_t)len * (size_t)outch * sizeof(float));
+    return 0;
+}
+
+static DspDesc g_atmos_bed_desc = {
+    "BioShock Spatial Atmos Bed", 0x00010000, 0,
+    NULL, NULL, NULL, atmos_bed_dsp_read, NULL,
+    0, NULL, NULL, NULL, NULL, 0, 0, NULL };
 
 static int __stdcall hrtf_create(DspState *st)
 {
@@ -555,6 +582,45 @@ static int __stdcall hrtf_dsp_read(DspState *st, float *in, float *out, unsigned
     if (!s || inch < 1 || outch < 2) {
         if (in != out && len > 0 && outch > 0)
             memcpy(out, in, (size_t)len * (size_t)outch * sizeof(float));
+        return 0;
+    }
+
+    if (g_atmos_on && atmos_is_active()) {
+        int slot_idx = (int)(s - g_hrtf);
+        float sx = 0.0f, sy = 0.0f, sz = -1.5f;
+        int valid = 0;
+        if (s->pos_valid && g_lpos_valid && s->pan_level > 0.01f) {
+            FmodVec lp = g_lpos, lf = g_lfwd, lu = g_lup;
+            float fl = sqrtf(lf.x * lf.x + lf.y * lf.y + lf.z * lf.z);
+            float ul = sqrtf(lu.x * lu.x + lu.y * lu.y + lu.z * lu.z);
+            if (fl > 1e-4f && ul > 1e-4f) {
+                lf.x /= fl; lf.y /= fl; lf.z /= fl;
+                lu.x /= ul; lu.y /= ul; lu.z /= ul;
+                float rx = lu.y * lf.z - lu.z * lf.y;
+                float ry = lu.z * lf.x - lu.x * lf.z;
+                float rz = lu.x * lf.y - lu.y * lf.x;
+                float rl = sqrtf(rx * rx + ry * ry + rz * rz);
+                if (rl > 1e-4f) {
+                    rx /= rl; ry /= rl; rz /= rl;
+                    float dx = s->px - lp.x, dy = s->py - lp.y, dz = s->pz - lp.z;
+                    float dist = sqrtf(dx * dx + dy * dy + dz * dz);
+                    if (dist < 45.0f) {
+                        sx = 0.0f; sy = 0.0f; sz = -1.5f;
+                    } else {
+                        /* Scale UE units (~2cm) to meters, clamped to [0.8m .. 15m] */
+                        float dm = clampf(dist * 0.02f, 0.8f, 15.0f);
+                        float scale = dm / dist;
+                        /* Windows Spatial Audio: right-handed (+X right, +Y up, -Z forward) */
+                        sx = (dx * rx + dy * ry + dz * rz) * scale;
+                        sy = (dx * lu.x + dy * lu.y + dz * lu.z) * scale;
+                        sz = -(dx * lf.x + dy * lf.y + dz * lf.z) * scale;
+                    }
+                    valid = 1;
+                }
+            }
+        }
+        atmos_push_obj(slot_idx, in, len, inch, sx, sy, sz, valid);
+        memset(out, 0, (size_t)len * (size_t)outch * sizeof(float));
         return 0;
     }
 
@@ -686,14 +752,20 @@ static DspDesc g_hrtf_desc = {
 static void hrtf_init_pool(void *sys)
 {
     void *master = NULL;
-    int i, ok = 0;
-    if (!cfg.hrtf_on || !sys || !p_hrtfCreateCG || !p_createDSP || !p_cgAddDSP || !p_hrtfCgAddGroup) return;
+    int i, ok = 0, limit = HRTF_SLOTS;
+    if ((!cfg.hrtf_on && !g_atmos_on) || !sys || !p_hrtfCreateCG || !p_createDSP || !p_cgAddDSP || !p_hrtfCgAddGroup) return;
+    if (g_atmos_on) {
+        limit = atmos_max_dyn();
+        if (limit > HRTF_SLOTS) limit = HRTF_SLOTS;
+        if (limit <= 0) return;
+    }
+    g_pool_slots = limit;
     if (p_hrtfGetMasterCG) p_hrtfGetMasterCG(sys, &master);
     EnterCriticalSection(&g_hrtf_cs);
-    for (i = 0; i < HRTF_SLOTS; i++) {
+    for (i = 0; i < limit; i++) {
         char nm[24];
         void *cg = NULL, *dsp = NULL, *conn = NULL;
-        _snprintf(nm, sizeof nm, "HRTF_%02d", i);
+        _snprintf(nm, sizeof nm, g_atmos_on ? "ATMOS_%02d" : "HRTF_%02d", i);
         if (p_hrtfCreateCG(sys, nm, &cg) == 0 && cg) {
             g_hrtf_init_idx = i;
             if (p_createDSP(sys, &g_hrtf_desc, &dsp) == 0 && dsp) {
@@ -711,14 +783,14 @@ static void hrtf_init_pool(void *sys)
     g_hrtf_init_idx = -1;
     g_hrtf_ready = (ok > 0);
     LeaveCriticalSection(&g_hrtf_cs);
-    logf_("[ok] HRTF 3D esferico iniciado: %d/%d slots de canal prontos", ok, HRTF_SLOTS);
+    logf_("[ok] %s iniciado: %d/%d slots de canal prontos", g_atmos_on ? "SpatialAtmos 3D" : "HRTF 3D esferico", ok, limit);
 }
 
 static HrtfSlot *hrtf_find_slot(void *ch)
 {
     int i;
     if (!g_hrtf_ready || !ch) return NULL;
-    for (i = 0; i < HRTF_SLOTS; i++)
+    for (i = 0; i < g_pool_slots; i++)
         if (g_hrtf[i].ch == ch) return &g_hrtf[i];
     return NULL;
 }
@@ -729,11 +801,11 @@ static HrtfSlot *hrtf_acquire_slot(void *ch)
     HrtfSlot *slot = NULL;
     if (!g_hrtf_ready || !ch) return NULL;
     EnterCriticalSection(&g_hrtf_cs);
-    for (i = 0; i < HRTF_SLOTS; i++) {
+    for (i = 0; i < g_pool_slots; i++) {
         if (g_hrtf[i].ch == ch) { slot = &g_hrtf[i]; break; }
     }
     if (!slot) {
-        for (i = 0; i < HRTF_SLOTS; i++) {
+        for (i = 0; i < g_pool_slots; i++) {
             unsigned char playing = 0;
             if (!g_hrtf[i].cg) continue;
             if (!g_hrtf[i].ch || (p_hrtfChIsPlaying && (p_hrtfChIsPlaying(g_hrtf[i].ch, &playing) != 0 || !playing))) {
@@ -758,7 +830,7 @@ static HrtfSlot *hrtf_acquire_slot(void *ch)
 
 static int __stdcall hrtf_setcg_hook(void *ch, void *grp)
 {
-    if (cfg.hrtf_on && g_hrtf_ready && grp) {
+    if ((cfg.hrtf_on || g_atmos_on) && g_hrtf_ready && grp) {
         HrtfSlot *s = hrtf_find_slot(ch);
         if (s && s->cg && grp != s->cg && p_hrtfCgAddGroup) {
             p_hrtfCgAddGroup(grp, s->cg);
@@ -783,7 +855,7 @@ static int __stdcall listener_hook(void *sys, int listener, const FmodVec *pos, 
 static int __stdcall set3dattr_hook(void *ch, const FmodVec *pos, const FmodVec *vel)
 {
     FmodVec adj;
-    if (pos && cfg.hrtf_on && g_hrtf_ready) {
+    if (pos && (cfg.hrtf_on || g_atmos_on) && g_hrtf_ready) {
         HrtfSlot *s = hrtf_find_slot(ch);
         if (s) {
             s->px = pos->x; s->py = pos->y; s->pz = pos->z;
@@ -820,14 +892,14 @@ static int __stdcall playsound_hook(void *sys, int chidx, void *snd, int paused,
             int is3d = (cm & 0x10) != 0;
             int ty = 0, fm = 0, nch = 0, bits = 0;
             if (snd && p_sndGetFormat) p_sndGetFormat(snd, &ty, &fm, &nch, &bits);
-            if (cfg.hrtf_on && g_hrtf_ready && is3d && nch == 1 && o_hrtfSetCG) {
+            if ((cfg.hrtf_on || g_atmos_on) && g_hrtf_ready && is3d && nch == 1 && o_hrtfSetCG) {
                 HrtfSlot *s = hrtf_acquire_slot(*ch_out);
                 if (s && s->cg) {
                     if (o_set3DPanLevel) o_set3DPanLevel(*ch_out, 0.0f);
                     if (p_chSpeakerMix) p_chSpeakerMix(*ch_out, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
                     o_hrtfSetCG(*ch_out, s->cg);
                     if (InterlockedIncrement(&g_hrtf_logs) <= 30)
-                        logf_("[HRTF] 3D mono atribuido ao slot %d", (int)(s - g_hrtf));
+                        logf_("[%s] 3D mono atribuido ao slot %d", g_atmos_on ? "SpatialAtmos" : "HRTF", (int)(s - g_hrtf));
                 }
             } else if (cfg.surround_front_fix && g_spkmode >= 3 && p_chSpeakerMix) {
                 if (!is3d) {
@@ -844,7 +916,7 @@ static int __stdcall playsound_hook(void *sys, int chidx, void *snd, int paused,
 
 static int __stdcall set3dpanlevel_hook(void *ch, float lvl)
 {
-    if (cfg.hrtf_on && g_hrtf_ready) {
+    if ((cfg.hrtf_on || g_atmos_on) && g_hrtf_ready) {
         HrtfSlot *s = hrtf_find_slot(ch);
         if (s) {
             s->pan_level = clampf(lvl, 0.0f, 1.0f);
@@ -881,7 +953,15 @@ static int __stdcall init_hook(void *sys, int maxch, unsigned flags, void *extra
         }
     }
     if (cfg.virt_channels > maxch) maxch = cfg.virt_channels;
-    if (cfg.hrtf_on) {
+    if (cfg.spatial_atmos) {
+        typedef int (__stdcall *SetI_t)(void *, int);
+        HMODULE fm = GetModuleHandleW(L"fmodex.dll");
+        SetI_t ssm = fm ? (SetI_t)GetProcAddress(fm, "?setSpeakerMode@System@FMOD@@QAG?AW4FMOD_RESULT@@W4FMOD_SPEAKERMODE@@@Z") : NULL;
+        if (ssm) {
+            r = ssm(sys, 6); /* FMOD_SPEAKERMODE_7POINT1 for 7.1 Atmos bed */
+            logf_("%s SpatialAtmos=1: FMOD em modo 7.1 (FMOD_RESULT %d)", r ? "ERRO:" : "[ok]", r);
+        }
+    } else if (cfg.hrtf_on) {
         typedef int (__stdcall *SetI_t)(void *, int);
         HMODULE fm = GetModuleHandleW(L"fmodex.dll");
         SetI_t ssm = fm ? (SetI_t)GetProcAddress(fm, "?setSpeakerMode@System@FMOD@@QAG?AW4FMOD_RESULT@@W4FMOD_SPEAKERMODE@@@Z") : NULL;
@@ -929,7 +1009,20 @@ static int __stdcall init_hook(void *sys, int maxch, unsigned flags, void *extra
             logf_("saida: speakermode=%d output=%d canais de saida=%d (formato %d, entrada max %d)", sm, ot, d2, d1, d3);
             g_spkmode = sm;
         }
-        if (cfg.hrtf_on) hrtf_init_pool(sys);
+        if (cfg.spatial_atmos) {
+            if (atmos_start(g_rate, logf_)) {
+                void *master = NULL, *bed_dsp = NULL, *conn = NULL;
+                g_atmos_on = 1;
+                if (p_hrtfGetMasterCG && p_hrtfGetMasterCG(sys, &master) == 0 && master &&
+                    p_createDSP && p_createDSP(sys, &g_atmos_bed_desc, &bed_dsp) == 0 && bed_dsp &&
+                    p_cgAddDSP && p_cgAddDSP(master, bed_dsp, &conn) == 0) {
+                    logf_("[ok] [SpatialAtmos] Master 7.1 bed tap conectado");
+                }
+                hrtf_init_pool(sys);
+            }
+        } else if (cfg.hrtf_on) {
+            hrtf_init_pool(sys);
+        }
     }
     return r;
 }
@@ -1164,21 +1257,21 @@ static void install_fmod_hooks(void)
         p_chSpeakerMix = (ChMix_t)FMODFN(m, "?setSpeakerMix@Channel@FMOD@@QAG?AW4FMOD_RESULT@@MMMMMMMM@Z");
         o_set3DPanLevel = (ChPl_t)hook_export(m, "?set3DPanLevel@Channel@FMOD@@QAG?AW4FMOD_RESULT@@M@Z",
                                               "Channel::set3DPanLevel (niveis 4.07)", (void *)set3dpanlevel_hook);
-        if (cfg.surround_front_fix || cfg.hrtf_on) {
+        if (cfg.surround_front_fix || cfg.hrtf_on || cfg.spatial_atmos) {
             o_set3DListener = (SysListen_t)hook_export(m, "?set3DListenerAttributes@System@FMOD@@QAG?AW4FMOD_RESULT@@HPBUFMOD_VECTOR@@000@Z",
                                                        "System::set3DListenerAttributes", (void *)listener_hook);
             o_set3DAttr = (Ch3DAttr_t)hook_export(m, "?set3DAttributes@Channel@FMOD@@QAG?AW4FMOD_RESULT@@PBUFMOD_VECTOR@@0@Z",
-                                                  "Channel::set3DAttributes (front-snap/HRTF)", (void *)set3dattr_hook);
+                                                  "Channel::set3DAttributes (front-snap/HRTF/Atmos)", (void *)set3dattr_hook);
             o_playSound = (SysPlay_t)hook_export(m, "?playSound@System@FMOD@@QAG?AW4FMOD_RESULT@@W4FMOD_CHANNELINDEX@@PAVSound@2@_NPAPAVChannel@2@@Z",
-                                                 "System::playSound (2D front-only/HRTF)", (void *)playsound_hook);
+                                                 "System::playSound (2D front-only/HRTF/Atmos)", (void *)playsound_hook);
         }
-        if (cfg.hrtf_on) {
+        if (cfg.hrtf_on || cfg.spatial_atmos) {
             p_hrtfCreateCG = (ObjPtr2_t)FMODFN(m, "?createChannelGroup@System@FMOD@@QAG?AW4FMOD_RESULT@@PBDPAPAVChannelGroup@2@@Z");
             p_hrtfCgAddGroup = (ObjPtr_t)FMODFN(m, "?addGroup@ChannelGroup@FMOD@@QAG?AW4FMOD_RESULT@@PAV12@@Z");
             p_hrtfGetMasterCG = (ObjPtr_t)FMODFN(m, "?getMasterChannelGroup@System@FMOD@@QAG?AW4FMOD_RESULT@@PAPAVChannelGroup@2@@Z");
             p_hrtfChIsPlaying = (ChPlayQ_t)FMODFN(m, "?isPlaying@Channel@FMOD@@QAG?AW4FMOD_RESULT@@PA_N@Z");
             o_hrtfSetCG = (ChSetCG_t)hook_export(m, "?setChannelGroup@Channel@FMOD@@QAG?AW4FMOD_RESULT@@PAVChannelGroup@2@@Z",
-                                                 "Channel::setChannelGroup (HRTF)", (void *)hrtf_setcg_hook);
+                                                 "Channel::setChannelGroup (HRTF/Atmos)", (void *)hrtf_setcg_hook);
         }
     }
     if (cfg.hw_streams && cfg.reverb_on) {
@@ -1799,6 +1892,8 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID r)
         if (try_patch_exe(0)) return TRUE;
         t = CreateThread(NULL, 0, patch_thread, NULL, 0, NULL);
         if (t) CloseHandle(t);
+    } else if (reason == DLL_PROCESS_DETACH) {
+        atmos_stop();
     }
     return TRUE;
 }
