@@ -53,11 +53,15 @@ typedef struct {
     float cur_sx, cur_sy, cur_sz;
     int cur_init;
     int primed;
+    float last_s;
+    int need_fadein;
 } AtmosObjBuf;
 
 static float g_bed_ring[ATMOS_RING_FRAMES * ATMOS_BED_IN_CH];
 static volatile LONG g_bed_wr, g_bed_rd;
 static int g_bed_primed;
+static float g_bed_last[ATMOS_BED_CH];
+static int g_bed_fadein[ATMOS_BED_CH];
 static float g_top_dly[4][ATMOS_TOP_DLY];
 static int g_top_wp[4];
 static float g_top_hpf_x1[4], g_top_hpf_y1[4];
@@ -254,11 +258,11 @@ static DWORD WINAPI atmos_thread(LPVOID unused)
             LONG wr = g_bed_wr;
             LONG avail = wr - rd;
             if (!g_bed_primed) {
-                if (avail >= 1024) g_bed_primed = 1;
+                if (avail >= 1920) g_bed_primed = 1;
                 else avail = 0;
             }
             if (avail > (ATMOS_RING_FRAMES / 2)) {
-                rd = wr - 1536;
+                rd = wr - 2048;
                 avail = wr - rd;
             }
             UINT32 copy = (avail > 0) ? ((UINT32)avail < frames ? (UINT32)avail : frames) : 0;
@@ -303,8 +307,21 @@ static DWORD WINAPI atmos_thread(LPVOID unused)
                         g_top_hpf_x1[t] = x1;
                         g_top_hpf_y1[t] = y1;
                     }
+                    if (copy > 0 && g_bed_fadein[c]) {
+                        UINT32 fi = copy < 64 ? copy : 64;
+                        for (f = 0; f < fi; f++) dst[f] *= (float)f / (float)fi;
+                        g_bed_fadein[c] = 0;
+                    }
+                    if (copy > 0) g_bed_last[c] = dst[copy - 1];
                     if (copy < frames) {
-                        memset(dst + copy, 0, (size_t)(frames - copy) * sizeof(float));
+                        /* Click-free exponential decay to 0 instead of hard step */
+                        float lv = g_bed_last[c];
+                        for (f = copy; f < frames; f++) {
+                            lv *= 0.94f;
+                            dst[f] = lv;
+                        }
+                        g_bed_last[c] = lv;
+                        g_bed_fadein[c] = 1;
                     }
                 }
             }
@@ -361,8 +378,20 @@ static DWORD WINAPI atmos_thread(LPVOID unused)
                     for (f = 0; f < copy; f++) {
                         dst[f] = o->ring[(rd + (LONG)f) & ATMOS_RING_MASK];
                     }
+                    if (copy > 0 && o->need_fadein) {
+                        UINT32 fi = copy < 64 ? copy : 64;
+                        for (f = 0; f < fi; f++) dst[f] *= (float)f / (float)fi;
+                        o->need_fadein = 0;
+                    }
+                    if (copy > 0) o->last_s = dst[copy - 1];
                     if (copy < frames) {
-                        memset(dst + copy, 0, (size_t)(frames - copy) * sizeof(float));
+                        float lv = o->last_s;
+                        for (f = copy; f < frames; f++) {
+                            lv *= 0.94f;
+                            dst[f] = lv;
+                        }
+                        o->last_s = lv;
+                        o->need_fadein = 1;
                     }
                 }
                 if (copy > 0) InterlockedExchange(&o->rd, rd + (LONG)copy);
