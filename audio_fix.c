@@ -657,7 +657,8 @@ static int __stdcall hrtf_dsp_read(DspState *st, float *in, float *out, unsigned
     float sr = (float)(g_rate > 8000 ? g_rate : 48000);
     float pan = s->pan_level;
     float tgt_dL = 0.0f, tgt_dR = 0.0f;
-    float aL = 1.0f, aR = 1.0f;         /* Brown-Duda head-shadow alpha [0.18..1.0] */
+    float gL = 1.0f, gR = 1.0f;         /* broadband ILD */
+    float aL = 1.0f, aR = 1.0f;         /* Brown-Duda head-shadow alpha [0.14..1.0] */
     float back_att = 1.0f;              /* high-freq rear pinna shadow */
     float notch_hz = 8000.0f, notch_db = 0.0f;
     int active = (s->pos_valid && g_lpos_valid && pan > 0.01f);
@@ -678,7 +679,7 @@ static int __stdcall hrtf_dsp_read(DspState *st, float *in, float *out, unsigned
                 rx /= rl; ry /= rl; rz /= rl;
                 float dx = s->px - lp.x, dy = s->py - lp.y, dz = s->pz - lp.z;
                 float dist = sqrtf(dx * dx + dy * dy + dz * dz);
-                if (dist >= 45.0f) {
+                if (dist >= 25.0f) {
                     float lx = (dx * rx + dy * ry + dz * rz) / dist; /* +right, -left */
                     float ly = (dx * lu.x + dy * lu.y + dz * lu.z) / dist; /* +up, -down */
                     float lz = (dx * lf.x + dy * lf.y + dz * lf.z) / dist; /* +front, -back */
@@ -689,25 +690,24 @@ static int __stdcall hrtf_dsp_read(DspState *st, float *in, float *out, unsigned
                     if (itd_samp > (float)(HRTF_DLY_N - 4)) itd_samp = (float)(HRTF_DLY_N - 4);
                     if (lat > 0.0f) { tgt_dL = itd_samp; tgt_dR = 0.0f; }
                     else            { tgt_dL = 0.0f; tgt_dR = itd_samp; }
-                    /* Brown-Duda head-shadow alpha per ear */
-                    aR = clampf(1.0f + 0.55f * (lat - 1.0f) * pan, 0.20f, 1.0f);
-                    aL = clampf(1.0f + 0.55f * (-lat - 1.0f) * pan, 0.20f, 1.0f);
-                    /* Rear pinna high-frequency rolloff when behind listener */
-                    if (lz < 0.0f) back_att = 1.0f + 0.35f * lz * pan; /* down to 0.65 directly behind */
-                    /* KEMAR-inspired vertical elevation pinna notch:
-                       below (-90 deg) -> ~5.5 kHz, eye level -> ~7.8 kHz, above (+90 deg) -> ~11.2 kHz */
-                    float elev = asinf(clampf(ly, -1.0f, 1.0f)); /* -pi/2 .. +pi/2 */
-                    float en = elev * (2.0f / 3.14159265f);      /* -1 .. +1 */
-                    notch_hz = 7800.0f + en * (en > 0.0f ? 3400.0f : 2300.0f);
+                    /* Broadband ILD + Brown-Duda head-shadow alpha per ear */
+                    gR = clampf(1.0f + 0.15f * lat * pan - (lat < 0.0f ? -0.55f * lat * pan : 0.0f), 0.30f, 1.15f);
+                    gL = clampf(1.0f - 0.15f * lat * pan - (lat > 0.0f ?  0.55f * lat * pan : 0.0f), 0.30f, 1.15f);
+                    aR = clampf(1.0f + 0.65f * (lat - 1.0f) * pan, 0.14f, 1.0f);
+                    aL = clampf(1.0f + 0.65f * (-lat - 1.0f) * pan, 0.14f, 1.0f);
+                    if (lz < 0.0f) back_att = 1.0f + 0.50f * lz * pan;
+                    float elev = asinf(clampf(ly, -1.0f, 1.0f));
+                    float en = elev * (2.0f / 3.14159265f);
+                    notch_hz = 7800.0f + en * (en > 0.0f ? 3600.0f : 2600.0f);
                     if (notch_hz > sr * 0.42f) notch_hz = sr * 0.42f;
-                    notch_db = -5.5f * pan * (0.35f + 0.65f * fabsf(en));
+                    notch_db = -8.0f * pan * (0.35f + 0.65f * fabsf(en));
                 }
             }
         }
     }
 
-    /* 1st-order Brown-Duda head-shadow shelving coefficients (fc ~ 1.8 kHz) */
-    float k_sh = 1.0f / tanf(3.14159265f * 1800.0f / sr);
+    /* 1st-order Brown-Duda head-shadow shelving coefficients (fc ~ 1.3 kHz) */
+    float k_sh = 1.0f / tanf(3.14159265f * 1300.0f / sr);
     float inv_sh = 1.0f / (1.0f + k_sh);
     float b0L = (aL * back_att + k_sh) * inv_sh, b1L = (aL * back_att - k_sh) * inv_sh;
     float b0R = (aR * back_att + k_sh) * inv_sh, b1R = (aR * back_att - k_sh) * inv_sh;
@@ -717,7 +717,7 @@ static int __stdcall hrtf_dsp_read(DspState *st, float *in, float *out, unsigned
     float A = powf(10.0f, notch_db / 40.0f);
     float w0 = 2.0f * 3.14159265f * notch_hz / sr;
     float cw = cosf(w0), sw = sinf(w0);
-    float q_alpha = sw / (2.0f * 2.2f);
+    float q_alpha = sw / (2.0f * 2.0f);
     float pb0 = 1.0f + q_alpha * A, pb1 = -2.0f * cw, pb2 = 1.0f - q_alpha * A;
     float pa0 = 1.0f + q_alpha / A, pa1 = -2.0f * cw, pa2 = 1.0f - q_alpha / A;
     float ip0 = 1.0f / pa0;
@@ -751,15 +751,15 @@ static int __stdcall hrtf_dsp_read(DspState *st, float *in, float *out, unsigned
         float yR = b0R * dR + b1R * shRx1 - a1_sh * shRy1;
         shRx1 = dR; shRy1 = yR;
 
-        /* Pinna elevation notch */
-        float oL = pb0 * yL + pb1 * bqLx1 + pb2 * bqLx2 - pa1 * bqLy1 - pa2 * bqLy2;
-        bqLx2 = bqLx1; bqLx1 = yL; bqLy2 = bqLy1; bqLy1 = oL;
-        float oR = pb0 * yR + pb1 * bqRx1 + pb2 * bqRx2 - pa1 * bqRy1 - pa2 * bqRy2;
-        bqRx2 = bqRx1; bqRx1 = yR; bqRy2 = bqRy1; bqRy1 = oR;
+        /* Pinna elevation notch + broadband ILD */
+        float oL = (pb0 * yL + pb1 * bqLx1 + pb2 * bqLx2 - pa1 * bqLy1 - pa2 * bqLy2) * gL;
+        bqLx2 = bqLx1; bqLx1 = yL; bqLy2 = bqLy1; bqLy1 = oL / (gL > 0.01f ? gL : 1.0f);
+        float oR = (pb0 * yR + pb1 * bqRx1 + pb2 * bqRx2 - pa1 * bqRy1 - pa2 * bqRy2) * gR;
+        bqRx2 = bqRx1; bqRx1 = yR; bqRy2 = bqRy1; bqRy1 = oR / (gR > 0.01f ? gR : 1.0f);
 
         float *po = out + (size_t)n * (size_t)outch;
-        po[0] = oL;
-        po[1] = oR;
+        po[0] = (oL > 0.95f || oL < -0.95f) ? tanhf(oL) : oL;
+        po[1] = (oR > 0.95f || oR < -0.95f) ? tanhf(oR) : oR;
         {
             int c;
             for (c = 2; c < outch; c++) po[c] = 0.0f;
