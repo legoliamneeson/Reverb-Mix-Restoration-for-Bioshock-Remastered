@@ -24,7 +24,10 @@ static const GUID kIID_ISpatialAudioObjectRenderStream = { 0xBAB5F473, 0xB423, 0
 
 #define ATMOS_RING_FRAMES 8192
 #define ATMOS_RING_MASK   (ATMOS_RING_FRAMES - 1)
-#define ATMOS_BED_CH      8
+#define ATMOS_BED_IN_CH   8
+#define ATMOS_BED_CH      12
+#define ATMOS_TOP_DLY     1024
+#define ATMOS_TOP_MASK    (ATMOS_TOP_DLY - 1)
 
 static const AudioObjectType BED_TYPES[ATMOS_BED_CH] = {
     AudioObjectType_FrontLeft,
@@ -34,7 +37,11 @@ static const AudioObjectType BED_TYPES[ATMOS_BED_CH] = {
     AudioObjectType_BackLeft,
     AudioObjectType_BackRight,
     AudioObjectType_SideLeft,
-    AudioObjectType_SideRight
+    AudioObjectType_SideRight,
+    AudioObjectType_TopFrontLeft,
+    AudioObjectType_TopFrontRight,
+    AudioObjectType_TopBackLeft,
+    AudioObjectType_TopBackRight
 };
 
 typedef struct {
@@ -47,8 +54,11 @@ typedef struct {
     int cur_init;
 } AtmosObjBuf;
 
-static float g_bed_ring[ATMOS_RING_FRAMES * ATMOS_BED_CH];
+static float g_bed_ring[ATMOS_RING_FRAMES * ATMOS_BED_IN_CH];
 static volatile LONG g_bed_wr, g_bed_rd;
+static float g_top_dly[4][ATMOS_TOP_DLY];
+static int g_top_wp[4];
+static float g_top_hpf_x1[4], g_top_hpf_y1[4];
 static AtmosObjBuf g_objs[ATMOS_MAX_DYN];
 
 static volatile int g_active;
@@ -84,10 +94,10 @@ void atmos_push_bed(const float *interleaved, unsigned frames, int nch)
         g_bed_rd = wr - (ATMOS_RING_FRAMES / 4);
     }
     for (f = 0; f < frames; f++) {
-        unsigned idx = (unsigned)(wr & ATMOS_RING_MASK) * ATMOS_BED_CH;
+        unsigned idx = (unsigned)(wr & ATMOS_RING_MASK) * ATMOS_BED_IN_CH;
         const float *src = interleaved + (size_t)f * (size_t)nch;
         int c;
-        for (c = 0; c < ATMOS_BED_CH; c++) {
+        for (c = 0; c < ATMOS_BED_IN_CH; c++) {
             g_bed_ring[idx + c] = (c < nch) ? src[c] : 0.0f;
         }
         wr++;
@@ -245,8 +255,9 @@ static DWORD WINAPI atmos_thread(LPVOID unused)
         hr = ISpatialAudioObjectRenderStream_BeginUpdatingAudioObjects(stream, &avail_dyn, &frames);
         if (FAILED(hr)) continue;
 
-        /* 1. Static 7.1 bed */
+        /* 1. Static 7.1.4 bed (8 ear-level channels + 4 decorrelated HPF overhead height channels) */
         {
+            static const int TOP_DLY_SAMPS[4] = { 528, 672, 768, 912 }; /* ~11, 14, 16, 19 ms @ 48 kHz */
             LONG rd = g_bed_rd;
             LONG wr = g_bed_wr;
             LONG avail = wr - rd;
@@ -263,8 +274,34 @@ static DWORD WINAPI atmos_thread(LPVOID unused)
                 if (SUCCEEDED(ISpatialAudioObject_GetBuffer(bed_obj[c], &buf, &blen)) && buf) {
                     float *dst = (float *)buf;
                     UINT32 f;
-                    for (f = 0; f < copy; f++) {
-                        dst[f] = g_bed_ring[((unsigned)((rd + (LONG)f) & ATMOS_RING_MASK)) * ATMOS_BED_CH + c];
+                    if (c < ATMOS_BED_IN_CH) {
+                        for (f = 0; f < copy; f++) {
+                            dst[f] = g_bed_ring[((unsigned)((rd + (LONG)f) & ATMOS_RING_MASK)) * ATMOS_BED_IN_CH + c];
+                        }
+                    } else {
+                        /* Overhead height bed channel (t=0..3: TFL, TFR, TBL, TBR):
+                           HPF (~280 Hz) + decorrelation delay + -11 dB (0.28) diffuse ambience/reverb */
+                        int t = c - ATMOS_BED_IN_CH;
+                        int dly = TOP_DLY_SAMPS[t];
+                        int wp = g_top_wp[t];
+                        float x1 = g_top_hpf_x1[t], y1 = g_top_hpf_y1[t];
+                        for (f = 0; f < copy; f++) {
+                            unsigned idx = ((unsigned)((rd + (LONG)f) & ATMOS_RING_MASK)) * ATMOS_BED_IN_CH;
+                            float s = 0.0f;
+                            if (t == 0)      s = g_bed_ring[idx + 0] + 0.35f * g_bed_ring[idx + 6]; /* FL + SL */
+                            else if (t == 1) s = g_bed_ring[idx + 1] + 0.35f * g_bed_ring[idx + 7]; /* FR + SR */
+                            else if (t == 2) s = g_bed_ring[idx + 4] + 0.50f * g_bed_ring[idx + 6]; /* BL + SL */
+                            else             s = g_bed_ring[idx + 5] + 0.50f * g_bed_ring[idx + 7]; /* BR + SR */
+                            /* 1st-order HPF (~280 Hz @ 48 kHz: alpha = 0.964) */
+                            float hp = 0.964f * (y1 + s - x1);
+                            x1 = s; y1 = hp;
+                            g_top_dly[t][wp] = hp;
+                            dst[f] = g_top_dly[t][(wp - dly) & ATMOS_TOP_MASK] * 0.28f;
+                            wp = (wp + 1) & ATMOS_TOP_MASK;
+                        }
+                        g_top_wp[t] = wp;
+                        g_top_hpf_x1[t] = x1;
+                        g_top_hpf_y1[t] = y1;
                     }
                     if (copy < frames) {
                         memset(dst + copy, 0, (size_t)(frames - copy) * sizeof(float));

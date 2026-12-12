@@ -621,7 +621,16 @@ static int __stdcall hrtf_dsp_read(DspState *st, float *in, float *out, unsigned
             }
         }
         atmos_push_obj(slot_idx, in, len, inch, sx, sy, sz, valid);
-        memset(out, 0, (size_t)len * (size_t)outch * sizeof(float));
+        /* Keep a subtle (-15 dB) send into the zone reverb group so 3D Atmos objects
+           still excite Rapture's per-zone Freeverb + 7.1.4 overhead height bed */
+        for (n = 0; n < len; n++) {
+            float rev = in[(size_t)n * (size_t)inch] * 0.18f;
+            float *po = out + (size_t)n * (size_t)outch;
+            int c;
+            po[0] = rev;
+            if (outch > 1) po[1] = rev;
+            for (c = 2; c < outch; c++) po[c] = 0.0f;
+        }
         return 0;
     }
 
