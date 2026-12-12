@@ -4,7 +4,15 @@ A fork of [VictorFadel06/Reverb-Mix-Restoration-for-Bioshock-Remastered](https:/
 
 All original reverb, occlusion, and mix restoration work is credited to **VictorFadel06**. This fork adds surround-sound fixes for **Quad, 5.1, 7.1, and Dolby Atmos** setups where player gunshots and 2D sounds bleed into the rear speakers.
 
-## What's New in This Fork (v1.1)
+## What's New in This Fork (v1.2)
+
+### Per-Source 3D Spherical HRTF for Headphones (`HRTF=1`)
+- **True 3D Azimuth + Vertical Elevation:** Uses a pre-allocated 32-slot FMOD `ChannelGroup` DSP pool so every 3D mono source gets independent binaural HRTF processing before feeding into BioShock's per-zone Freeverb reverb.
+- **Woodworth-Schlosberg ITD + Brown-Duda Head-Shadow ILD + KEMAR Pinna Elevation:** Computes fractional-sample interaural time delay, angle-dependent head shadowing, rear pinna rolloff, and vertical elevation spectral notches (~5.5 kHz below to ~11.2 kHz above) with smooth per-sample slewing.
+- **Zero External Dependencies:** Runs natively inside `dsound.dll` with zero DSP leaks, while preserving FMOD's 3D distance attenuation, Doppler, and BioShock's wall-occlusion curves.
+- **Off by default (`HRTF=0`)** so 5.1/7.1/Dolby Atmos soundbar & speaker setups keep discrete surround output untouched; headphone users simply set `HRTF=1` in `BioshockRemasteredAudioFix.ini`.
+
+### Surround & Dolby Atmos Rear-Bleed Fixes (v1.1+)
 
 In multi-channel surround modes (`Quad`, `Surround`, `5.1`, `7.1` / Atmos), BioShock Remastered spawns player weapon sounds at `dist = 0.0` (the exact camera/listener origin) and routes 2D / low-pan-level mono channels into rear speakers (`BL`/`BR`). This fork adds:
 
@@ -32,7 +40,9 @@ All changes are made in memory at runtime; no game file is modified.
    [Audio]
    HardwareMode=1
    SurroundFrontFix=1
+   HRTF=0
    ```
+   *(Set `HRTF=1` for headphones to enable per-source 3D spherical HRTF; keep `HRTF=0` for 5.1/7.1/Atmos soundbars and speakers.)*
 3. *(Optional)* To generate a diagnostic log (`BioshockRemasteredAudioFix.log`), add:
    ```ini
    [Debug]

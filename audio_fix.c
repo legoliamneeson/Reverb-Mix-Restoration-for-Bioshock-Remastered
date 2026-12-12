@@ -40,7 +40,7 @@
 #include <string.h>
 #include <math.h>
 
-#define BRAF_VERSION "1.1"
+#define BRAF_VERSION "1.2"
 #define WAIT_MS 120000
 
 /* ------------------------------------------------------------------ log */
@@ -120,6 +120,7 @@ static struct {
     int hw_streams;          /* teste descartado: streams fora do reverb (medido: no original elas passam pelo reverb) */
     int spk_from_windows;    /* 1 = modo de alto-falantes pelo formato do Windows (como o FMOD 4.07) */
     int surround_front_fix;  /* 1 = impede som 2D e tiros 3D em dist=0 de vazarem para caixas traseiras em 5.1/7.1 */
+    int hrtf_on;             /* 1 = HRTF 3D esferico por fonte (azimute + elevacao) para fones de ouvido */
 } cfg;
 
 static const char DEFAULT_INI[] =
@@ -134,7 +135,10 @@ static const char DEFAULT_INI[] =
 "; 1 = keep 2D sounds and player-origin 3D sounds (gunshots/plasmids) on the\r\n"
 ";     front soundstage in 5.1/7.1/Atmos instead of bleeding into rear speakers\r\n"
 "; 0 = upstream FMOD 4.07 surround matrix (allows rear bleed on 2D/near sounds)\r\n"
-"SurroundFrontFix=1\r\n";
+"SurroundFrontFix=1\r\n"
+"; 1 = per-source 3D spherical HRTF (azimuth + vertical elevation) for HEADPHONES\r\n"
+";     (forces stereo binaural output; keep 0 for surround speakers / soundbars)\r\n"
+"HRTF=0\r\n";
 
 static float clampf(float v, float lo, float hi)
 {
@@ -162,6 +166,7 @@ static void load_config(void)
     }
     cfg.hw_mode = GetPrivateProfileIntW(L"Audio", L"HardwareMode", 1, ini) != 0;
     cfg.surround_front_fix = GetPrivateProfileIntW(L"Audio", L"SurroundFrontFix", 1, ini) != 0;
+    cfg.hrtf_on = GetPrivateProfileIntW(L"Audio", L"HRTF", 0, ini) != 0;
 
     /* Valores fixos: comportamento do BioShock original (sem opcoes) */
     cfg.reverb_on = 1;
@@ -493,18 +498,283 @@ typedef struct { float x, y, z; } FmodVec;
 typedef int (__stdcall *SysListen_t)(void *, int, const FmodVec *, const FmodVec *, const FmodVec *, const FmodVec *);
 typedef int (__stdcall *Ch3DAttr_t)(void *, const FmodVec *, const FmodVec *);
 typedef int (__stdcall *SysPlay_t)(void *, int, void *, int, void **);
+typedef int (__stdcall *ChPlayQ_t)(void *, unsigned char *);
+typedef int (__stdcall *ChSetCG_t)(void *, void *);
 static SysListen_t o_set3DListener;
 static Ch3DAttr_t o_set3DAttr;
 static SysPlay_t o_playSound;
-static FmodVec g_lpos, g_lfwd;
+static ChSetCG_t o_hrtfSetCG;
+static ObjPtr2_t p_hrtfCreateCG;
+static ObjPtr_t p_hrtfCgAddGroup, p_hrtfGetMasterCG;
+static ChPlayQ_t p_hrtfChIsPlaying;
+static FmodVec g_lpos, g_lfwd, g_lup;
 static volatile int g_lpos_valid;
-static LONG g_play_logs, g_near_logs;
+static LONG g_play_logs, g_near_logs, g_hrtf_logs;
+
+/* ---- Per-source 3D Spherical HRTF (Woodworth ITD + Brown-Duda ILD + Pinna Elevation) ---- */
+#define HRTF_SLOTS 32
+#define HRTF_DLY_N 64
+
+typedef struct {
+    void *cg;
+    void *dsp;
+    void *ch;
+    volatile float px, py, pz;
+    volatile float pan_level;
+    volatile int pos_valid;
+    float dly[HRTF_DLY_N];
+    int wpos;
+    float cur_dL, cur_dR;
+    float shLx1, shLy1, shRx1, shRy1;
+    float bqLx1, bqLx2, bqLy1, bqLy2;
+    float bqRx1, bqRx2, bqRy1, bqRy2;
+} HrtfSlot;
+
+static HrtfSlot g_hrtf[HRTF_SLOTS];
+static CRITICAL_SECTION g_hrtf_cs;
+static volatile int g_hrtf_ready;
+static int g_hrtf_init_idx;
+
+static int __stdcall hrtf_create(DspState *st)
+{
+    int idx = g_hrtf_init_idx;
+    if (idx >= 0 && idx < HRTF_SLOTS) st->plugindata = &g_hrtf[idx];
+    return 0;
+}
+
+static int __stdcall hrtf_release(DspState *st)
+{
+    st->plugindata = NULL;
+    return 0;
+}
+
+static int __stdcall hrtf_dsp_read(DspState *st, float *in, float *out, unsigned len, int inch, int outch)
+{
+    HrtfSlot *s = (HrtfSlot *)st->plugindata;
+    unsigned n;
+    if (!s || inch < 1 || outch < 2) {
+        if (in != out && len > 0 && outch > 0)
+            memcpy(out, in, (size_t)len * (size_t)outch * sizeof(float));
+        return 0;
+    }
+
+    float sr = (float)(g_rate > 8000 ? g_rate : 48000);
+    float pan = s->pan_level;
+    float tgt_dL = 0.0f, tgt_dR = 0.0f;
+    float aL = 1.0f, aR = 1.0f;         /* Brown-Duda head-shadow alpha [0.18..1.0] */
+    float back_att = 1.0f;              /* high-freq rear pinna shadow */
+    float notch_hz = 8000.0f, notch_db = 0.0f;
+    int active = (s->pos_valid && g_lpos_valid && pan > 0.01f);
+
+    if (active) {
+        FmodVec lp = g_lpos, lf = g_lfwd, lu = g_lup;
+        float fl = sqrtf(lf.x * lf.x + lf.y * lf.y + lf.z * lf.z);
+        float ul = sqrtf(lu.x * lu.x + lu.y * lu.y + lu.z * lu.z);
+        if (fl > 1e-4f && ul > 1e-4f) {
+            lf.x /= fl; lf.y /= fl; lf.z /= fl;
+            lu.x /= ul; lu.y /= ul; lu.z /= ul;
+            /* FMOD left-handed: right = cross(up, fwd) */
+            float rx = lu.y * lf.z - lu.z * lf.y;
+            float ry = lu.z * lf.x - lu.x * lf.z;
+            float rz = lu.x * lf.y - lu.y * lf.x;
+            float rl = sqrtf(rx * rx + ry * ry + rz * rz);
+            if (rl > 1e-4f) {
+                rx /= rl; ry /= rl; rz /= rl;
+                float dx = s->px - lp.x, dy = s->py - lp.y, dz = s->pz - lp.z;
+                float dist = sqrtf(dx * dx + dy * dy + dz * dz);
+                if (dist >= 45.0f) {
+                    float lx = (dx * rx + dy * ry + dz * rz) / dist; /* +right, -left */
+                    float ly = (dx * lu.x + dy * lu.y + dz * lu.z) / dist; /* +up, -down */
+                    float lz = (dx * lf.x + dy * lf.y + dz * lf.z) / dist; /* +front, -back */
+                    float lat = clampf(lx, -1.0f, 1.0f);
+                    float th = asinf(lat);
+                    /* Woodworth spherical-head ITD (a/c = 0.0002551s) */
+                    float itd_samp = 0.0002551f * sr * (fabsf(th) + sinf(fabsf(th))) * pan;
+                    if (itd_samp > (float)(HRTF_DLY_N - 4)) itd_samp = (float)(HRTF_DLY_N - 4);
+                    if (lat > 0.0f) { tgt_dL = itd_samp; tgt_dR = 0.0f; }
+                    else            { tgt_dL = 0.0f; tgt_dR = itd_samp; }
+                    /* Brown-Duda head-shadow alpha per ear */
+                    aR = clampf(1.0f + 0.55f * (lat - 1.0f) * pan, 0.20f, 1.0f);
+                    aL = clampf(1.0f + 0.55f * (-lat - 1.0f) * pan, 0.20f, 1.0f);
+                    /* Rear pinna high-frequency rolloff when behind listener */
+                    if (lz < 0.0f) back_att = 1.0f + 0.35f * lz * pan; /* down to 0.65 directly behind */
+                    /* KEMAR-inspired vertical elevation pinna notch:
+                       below (-90 deg) -> ~5.5 kHz, eye level -> ~7.8 kHz, above (+90 deg) -> ~11.2 kHz */
+                    float elev = asinf(clampf(ly, -1.0f, 1.0f)); /* -pi/2 .. +pi/2 */
+                    float en = elev * (2.0f / 3.14159265f);      /* -1 .. +1 */
+                    notch_hz = 7800.0f + en * (en > 0.0f ? 3400.0f : 2300.0f);
+                    if (notch_hz > sr * 0.42f) notch_hz = sr * 0.42f;
+                    notch_db = -5.5f * pan * (0.35f + 0.65f * fabsf(en));
+                }
+            }
+        }
+    }
+
+    /* 1st-order Brown-Duda head-shadow shelving coefficients (fc ~ 1.8 kHz) */
+    float k_sh = 1.0f / tanf(3.14159265f * 1800.0f / sr);
+    float inv_sh = 1.0f / (1.0f + k_sh);
+    float b0L = (aL * back_att + k_sh) * inv_sh, b1L = (aL * back_att - k_sh) * inv_sh;
+    float b0R = (aR * back_att + k_sh) * inv_sh, b1R = (aR * back_att - k_sh) * inv_sh;
+    float a1_sh = (1.0f - k_sh) * inv_sh;
+
+    /* 2nd-order peaking/notch biquad for vertical elevation pinna cue */
+    float A = powf(10.0f, notch_db / 40.0f);
+    float w0 = 2.0f * 3.14159265f * notch_hz / sr;
+    float cw = cosf(w0), sw = sinf(w0);
+    float q_alpha = sw / (2.0f * 2.2f);
+    float pb0 = 1.0f + q_alpha * A, pb1 = -2.0f * cw, pb2 = 1.0f - q_alpha * A;
+    float pa0 = 1.0f + q_alpha / A, pa1 = -2.0f * cw, pa2 = 1.0f - q_alpha / A;
+    float ip0 = 1.0f / pa0;
+    pb0 *= ip0; pb1 *= ip0; pb2 *= ip0; pa1 *= ip0; pa2 *= ip0;
+
+    float cur_dL = s->cur_dL, cur_dR = s->cur_dR;
+    int wp = s->wpos;
+    float shLx1 = s->shLx1, shLy1 = s->shLy1, shRx1 = s->shRx1, shRy1 = s->shRy1;
+    float bqLx1 = s->bqLx1, bqLx2 = s->bqLx2, bqLy1 = s->bqLy1, bqLy2 = s->bqLy2;
+    float bqRx1 = s->bqRx1, bqRx2 = s->bqRx2, bqRy1 = s->bqRy1, bqRy2 = s->bqRy2;
+
+    for (n = 0; n < len; n++) {
+        float x = in[(size_t)n * (size_t)inch];
+        s->dly[wp] = x;
+
+        cur_dL += (tgt_dL - cur_dL) * 0.01f;
+        cur_dR += (tgt_dR - cur_dR) * 0.01f;
+
+        /* Fractional-sample linear interpolation for ITD */
+        int iL = (int)cur_dL; float fL = cur_dL - (float)iL;
+        int pL0 = (wp - iL) & (HRTF_DLY_N - 1), pL1 = (wp - iL - 1) & (HRTF_DLY_N - 1);
+        float dL = s->dly[pL0] + (s->dly[pL1] - s->dly[pL0]) * fL;
+
+        int iR = (int)cur_dR; float fR = cur_dR - (float)iR;
+        int pR0 = (wp - iR) & (HRTF_DLY_N - 1), pR1 = (wp - iR - 1) & (HRTF_DLY_N - 1);
+        float dR = s->dly[pR0] + (s->dly[pR1] - s->dly[pR0]) * fR;
+
+        /* Head-shadow ILD filter */
+        float yL = b0L * dL + b1L * shLx1 - a1_sh * shLy1;
+        shLx1 = dL; shLy1 = yL;
+        float yR = b0R * dR + b1R * shRx1 - a1_sh * shRy1;
+        shRx1 = dR; shRy1 = yR;
+
+        /* Pinna elevation notch */
+        float oL = pb0 * yL + pb1 * bqLx1 + pb2 * bqLx2 - pa1 * bqLy1 - pa2 * bqLy2;
+        bqLx2 = bqLx1; bqLx1 = yL; bqLy2 = bqLy1; bqLy1 = oL;
+        float oR = pb0 * yR + pb1 * bqRx1 + pb2 * bqRx2 - pa1 * bqRy1 - pa2 * bqRy2;
+        bqRx2 = bqRx1; bqRx1 = yR; bqRy2 = bqRy1; bqRy1 = oR;
+
+        float *po = out + (size_t)n * (size_t)outch;
+        po[0] = oL;
+        po[1] = oR;
+        {
+            int c;
+            for (c = 2; c < outch; c++) po[c] = 0.0f;
+        }
+        wp = (wp + 1) & (HRTF_DLY_N - 1);
+    }
+
+    s->wpos = wp; s->cur_dL = cur_dL; s->cur_dR = cur_dR;
+    s->shLx1 = shLx1; s->shLy1 = shLy1; s->shRx1 = shRx1; s->shRy1 = shRy1;
+    s->bqLx1 = bqLx1; s->bqLx2 = bqLx2; s->bqLy1 = bqLy1; s->bqLy2 = bqLy2;
+    s->bqRx1 = bqRx1; s->bqRx2 = bqRx2; s->bqRy1 = bqRy1; s->bqRy2 = bqRy2;
+    return 0;
+}
+
+static DspDesc g_hrtf_desc = {
+    "BioShock 3D HRTF", 0x00010000, 0,
+    hrtf_create, hrtf_release, NULL, hrtf_dsp_read, NULL,
+    0, NULL, NULL, NULL, NULL, 0, 0, NULL };
+
+static void hrtf_init_pool(void *sys)
+{
+    void *master = NULL;
+    int i, ok = 0;
+    if (!cfg.hrtf_on || !sys || !p_hrtfCreateCG || !p_createDSP || !p_cgAddDSP || !p_hrtfCgAddGroup) return;
+    if (p_hrtfGetMasterCG) p_hrtfGetMasterCG(sys, &master);
+    EnterCriticalSection(&g_hrtf_cs);
+    for (i = 0; i < HRTF_SLOTS; i++) {
+        char nm[24];
+        void *cg = NULL, *dsp = NULL, *conn = NULL;
+        _snprintf(nm, sizeof nm, "HRTF_%02d", i);
+        if (p_hrtfCreateCG(sys, nm, &cg) == 0 && cg) {
+            g_hrtf_init_idx = i;
+            if (p_createDSP(sys, &g_hrtf_desc, &dsp) == 0 && dsp) {
+                if (p_cgAddDSP(cg, dsp, &conn) == 0) {
+                    if (master) p_hrtfCgAddGroup(master, cg);
+                    memset(&g_hrtf[i], 0, sizeof g_hrtf[i]);
+                    g_hrtf[i].cg = cg;
+                    g_hrtf[i].dsp = dsp;
+                    g_hrtf[i].pan_level = 1.0f;
+                    ok++;
+                }
+            }
+        }
+    }
+    g_hrtf_init_idx = -1;
+    g_hrtf_ready = (ok > 0);
+    LeaveCriticalSection(&g_hrtf_cs);
+    logf_("[ok] HRTF 3D esferico iniciado: %d/%d slots de canal prontos", ok, HRTF_SLOTS);
+}
+
+static HrtfSlot *hrtf_find_slot(void *ch)
+{
+    int i;
+    if (!g_hrtf_ready || !ch) return NULL;
+    for (i = 0; i < HRTF_SLOTS; i++)
+        if (g_hrtf[i].ch == ch) return &g_hrtf[i];
+    return NULL;
+}
+
+static HrtfSlot *hrtf_acquire_slot(void *ch)
+{
+    int i;
+    HrtfSlot *slot = NULL;
+    if (!g_hrtf_ready || !ch) return NULL;
+    EnterCriticalSection(&g_hrtf_cs);
+    for (i = 0; i < HRTF_SLOTS; i++) {
+        if (g_hrtf[i].ch == ch) { slot = &g_hrtf[i]; break; }
+    }
+    if (!slot) {
+        for (i = 0; i < HRTF_SLOTS; i++) {
+            unsigned char playing = 0;
+            if (!g_hrtf[i].cg) continue;
+            if (!g_hrtf[i].ch || (p_hrtfChIsPlaying && (p_hrtfChIsPlaying(g_hrtf[i].ch, &playing) != 0 || !playing))) {
+                slot = &g_hrtf[i];
+                break;
+            }
+        }
+    }
+    if (slot) {
+        slot->ch = ch;
+        slot->pos_valid = 0;
+        slot->pan_level = 1.0f;
+        memset(slot->dly, 0, sizeof slot->dly);
+        slot->shLx1 = slot->shLy1 = slot->shRx1 = slot->shRy1 = 0.0f;
+        slot->bqLx1 = slot->bqLx2 = slot->bqLy1 = slot->bqLy2 = 0.0f;
+        slot->bqRx1 = slot->bqRx2 = slot->bqRy1 = slot->bqRy2 = 0.0f;
+        slot->cur_dL = slot->cur_dR = 0.0f;
+    }
+    LeaveCriticalSection(&g_hrtf_cs);
+    return slot;
+}
+
+static int __stdcall hrtf_setcg_hook(void *ch, void *grp)
+{
+    if (cfg.hrtf_on && g_hrtf_ready && grp) {
+        HrtfSlot *s = hrtf_find_slot(ch);
+        if (s && s->cg && grp != s->cg && p_hrtfCgAddGroup) {
+            p_hrtfCgAddGroup(grp, s->cg);
+            return 0;
+        }
+    }
+    return o_hrtfSetCG(ch, grp);
+}
 
 static int __stdcall listener_hook(void *sys, int listener, const FmodVec *pos, const FmodVec *vel, const FmodVec *fwd, const FmodVec *up)
 {
     if (listener == 0 && pos && fwd) {
         g_lpos = *pos;
         g_lfwd = *fwd;
+        if (up) g_lup = *up;
+        else { g_lup.x = 0.0f; g_lup.y = 1.0f; g_lup.z = 0.0f; }
         g_lpos_valid = 1;
     }
     return o_set3DListener(sys, listener, pos, vel, fwd, up);
@@ -513,7 +783,14 @@ static int __stdcall listener_hook(void *sys, int listener, const FmodVec *pos, 
 static int __stdcall set3dattr_hook(void *ch, const FmodVec *pos, const FmodVec *vel)
 {
     FmodVec adj;
-    if (pos && g_spkmode >= 3 && g_lpos_valid) {
+    if (pos && cfg.hrtf_on && g_hrtf_ready) {
+        HrtfSlot *s = hrtf_find_slot(ch);
+        if (s) {
+            s->px = pos->x; s->py = pos->y; s->pz = pos->z;
+            s->pos_valid = 1;
+        }
+    }
+    if (pos && cfg.surround_front_fix && g_spkmode >= 3 && g_lpos_valid) {
         float dx = pos->x - g_lpos.x, dy = pos->y - g_lpos.y, dz = pos->z - g_lpos.z;
         float dist = sqrtf(dx * dx + dy * dy + dz * dz);
         if (dist < 45.0f) {
@@ -537,17 +814,28 @@ static int __stdcall set3dattr_hook(void *ch, const FmodVec *pos, const FmodVec 
 static int __stdcall playsound_hook(void *sys, int chidx, void *snd, int paused, void **ch_out)
 {
     int r = o_playSound(sys, chidx, snd, paused, ch_out);
-    if (r == 0 && ch_out && *ch_out && g_spkmode >= 3 && p_chGetMode && p_chSpeakerMix) {
+    if (r == 0 && ch_out && *ch_out && p_chGetMode) {
         unsigned cm = 0;
         if (p_chGetMode(*ch_out, &cm) == 0) {
             int is3d = (cm & 0x10) != 0;
-            if (!is3d) {
-                p_chSpeakerMix(*ch_out, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
-            }
-            if (InterlockedIncrement(&g_play_logs) <= 40) {
-                int ty = 0, fm = 0, nch = 0, bits = 0;
-                if (snd && p_sndGetFormat) p_sndGetFormat(snd, &ty, &fm, &nch, &bits);
-                logf_("[playSound] %s nch=%d mode=0x%08x%s", is3d ? "3D" : "2D", nch, cm, is3d ? "" : " -> front-only");
+            int ty = 0, fm = 0, nch = 0, bits = 0;
+            if (snd && p_sndGetFormat) p_sndGetFormat(snd, &ty, &fm, &nch, &bits);
+            if (cfg.hrtf_on && g_hrtf_ready && is3d && nch == 1 && o_hrtfSetCG) {
+                HrtfSlot *s = hrtf_acquire_slot(*ch_out);
+                if (s && s->cg) {
+                    if (o_set3DPanLevel) o_set3DPanLevel(*ch_out, 0.0f);
+                    if (p_chSpeakerMix) p_chSpeakerMix(*ch_out, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+                    o_hrtfSetCG(*ch_out, s->cg);
+                    if (InterlockedIncrement(&g_hrtf_logs) <= 30)
+                        logf_("[HRTF] 3D mono atribuido ao slot %d", (int)(s - g_hrtf));
+                }
+            } else if (cfg.surround_front_fix && g_spkmode >= 3 && p_chSpeakerMix) {
+                if (!is3d) {
+                    p_chSpeakerMix(*ch_out, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+                }
+                if (InterlockedIncrement(&g_play_logs) <= 40) {
+                    logf_("[playSound] %s nch=%d mode=0x%08x%s", is3d ? "3D" : "2D", nch, cm, is3d ? "" : " -> front-only");
+                }
             }
         }
     }
@@ -556,6 +844,13 @@ static int __stdcall playsound_hook(void *sys, int chidx, void *snd, int paused,
 
 static int __stdcall set3dpanlevel_hook(void *ch, float lvl)
 {
+    if (cfg.hrtf_on && g_hrtf_ready) {
+        HrtfSlot *s = hrtf_find_slot(ch);
+        if (s) {
+            s->pan_level = clampf(lvl, 0.0f, 1.0f);
+            return o_set3DPanLevel(ch, 0.0f);
+        }
+    }
     int r = o_set3DPanLevel(ch, lvl);
     if (r == 0 && lvl < 1.0f) mix407(ch, "set3DPanLevel");
     return r;
@@ -586,7 +881,15 @@ static int __stdcall init_hook(void *sys, int maxch, unsigned flags, void *extra
         }
     }
     if (cfg.virt_channels > maxch) maxch = cfg.virt_channels;
-    if (cfg.spk_from_windows) {
+    if (cfg.hrtf_on) {
+        typedef int (__stdcall *SetI_t)(void *, int);
+        HMODULE fm = GetModuleHandleW(L"fmodex.dll");
+        SetI_t ssm = fm ? (SetI_t)GetProcAddress(fm, "?setSpeakerMode@System@FMOD@@QAG?AW4FMOD_RESULT@@W4FMOD_SPEAKERMODE@@@Z") : NULL;
+        if (ssm) {
+            r = ssm(sys, 2); /* FMOD_SPEAKERMODE_STEREO for binaural HRTF */
+            logf_("%s HRTF=1: forcando FMOD em modo estereo binaural (FMOD_RESULT %d)", r ? "ERRO:" : "[ok]", r);
+        }
+    } else if (cfg.spk_from_windows) {
         typedef int (__stdcall *SetI_t)(void *, int);
         typedef int (__stdcall *GetI_t)(void *, int *);
         HMODULE fm = GetModuleHandleW(L"fmodex.dll");
@@ -626,6 +929,7 @@ static int __stdcall init_hook(void *sys, int maxch, unsigned flags, void *extra
             logf_("saida: speakermode=%d output=%d canais de saida=%d (formato %d, entrada max %d)", sm, ot, d2, d1, d3);
             g_spkmode = sm;
         }
+        if (cfg.hrtf_on) hrtf_init_pool(sys);
     }
     return r;
 }
@@ -860,13 +1164,21 @@ static void install_fmod_hooks(void)
         p_chSpeakerMix = (ChMix_t)FMODFN(m, "?setSpeakerMix@Channel@FMOD@@QAG?AW4FMOD_RESULT@@MMMMMMMM@Z");
         o_set3DPanLevel = (ChPl_t)hook_export(m, "?set3DPanLevel@Channel@FMOD@@QAG?AW4FMOD_RESULT@@M@Z",
                                               "Channel::set3DPanLevel (niveis 4.07)", (void *)set3dpanlevel_hook);
-        if (cfg.surround_front_fix) {
+        if (cfg.surround_front_fix || cfg.hrtf_on) {
             o_set3DListener = (SysListen_t)hook_export(m, "?set3DListenerAttributes@System@FMOD@@QAG?AW4FMOD_RESULT@@HPBUFMOD_VECTOR@@000@Z",
                                                        "System::set3DListenerAttributes", (void *)listener_hook);
             o_set3DAttr = (Ch3DAttr_t)hook_export(m, "?set3DAttributes@Channel@FMOD@@QAG?AW4FMOD_RESULT@@PBUFMOD_VECTOR@@0@Z",
-                                                  "Channel::set3DAttributes (front-snap)", (void *)set3dattr_hook);
+                                                  "Channel::set3DAttributes (front-snap/HRTF)", (void *)set3dattr_hook);
             o_playSound = (SysPlay_t)hook_export(m, "?playSound@System@FMOD@@QAG?AW4FMOD_RESULT@@W4FMOD_CHANNELINDEX@@PAVSound@2@_NPAPAVChannel@2@@Z",
-                                                 "System::playSound (2D front-only)", (void *)playsound_hook);
+                                                 "System::playSound (2D front-only/HRTF)", (void *)playsound_hook);
+        }
+        if (cfg.hrtf_on) {
+            p_hrtfCreateCG = (ObjPtr2_t)FMODFN(m, "?createChannelGroup@System@FMOD@@QAG?AW4FMOD_RESULT@@PBDPAPAVChannelGroup@2@@Z");
+            p_hrtfCgAddGroup = (ObjPtr_t)FMODFN(m, "?addGroup@ChannelGroup@FMOD@@QAG?AW4FMOD_RESULT@@PAV12@@Z");
+            p_hrtfGetMasterCG = (ObjPtr_t)FMODFN(m, "?getMasterChannelGroup@System@FMOD@@QAG?AW4FMOD_RESULT@@PAPAVChannelGroup@2@@Z");
+            p_hrtfChIsPlaying = (ChPlayQ_t)FMODFN(m, "?isPlaying@Channel@FMOD@@QAG?AW4FMOD_RESULT@@PA_N@Z");
+            o_hrtfSetCG = (ChSetCG_t)hook_export(m, "?setChannelGroup@Channel@FMOD@@QAG?AW4FMOD_RESULT@@PAVChannelGroup@2@@Z",
+                                                 "Channel::setChannelGroup (HRTF)", (void *)hrtf_setcg_hook);
         }
     }
     if (cfg.hw_streams && cfg.reverb_on) {
@@ -1470,6 +1782,7 @@ BOOL WINAPI DllMain(HINSTANCE h, DWORD reason, LPVOID r)
         wchar_t *s;
         HANDLE t;
         DisableThreadLibraryCalls(h);
+        InitializeCriticalSection(&g_hrtf_cs);
         GetModuleFileNameW(NULL, g_dir, MAX_PATH);
         s = wcsrchr(g_dir, L'\\');
         if (s) s[1] = 0; else g_dir[0] = 0;
