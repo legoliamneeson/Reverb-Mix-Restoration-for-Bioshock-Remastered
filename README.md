@@ -1,51 +1,54 @@
-# Reverb & Mix Restoration for BioShock Remastered — source code
+# Reverb & Mix Restoration for BioShock Remastered (Surround & Atmos Fork)
 
-Source of `dsound.dll` (version 1.0), a DirectSound proxy DLL for BioShock Remastered
-(Steam and GOG, `Build\Final\BioshockHD.exe`).
+A fork of [VictorFadel06/Reverb-Mix-Restoration-for-Bioshock-Remastered](https://github.com/VictorFadel06/Reverb-Mix-Restoration-for-Bioshock-Remastered) (`dsound.dll` proxy for BioShock Remastered, Steam and GOG, `Build\Final\BioshockHD.exe`).
 
-## What it does
+All original reverb, occlusion, and mix restoration work is credited to **VictorFadel06**. This fork adds surround-sound fixes for **Quad, 5.1, 7.1, and Dolby Atmos** setups where player gunshots and 2D sounds bleed into the rear speakers.
+
+## What's New in This Fork (v1.1)
+
+In multi-channel surround modes (`Quad`, `Surround`, `5.1`, `7.1` / Atmos), BioShock Remastered spawns player weapon sounds at `dist = 0.0` (the exact camera/listener origin) and routes 2D / low-pan-level mono channels into rear speakers (`BL`/`BR`). This fork adds:
+
+- **2D Front-Only Routing (`System::playSound` hook):** Forces 2D sounds strictly to Front Left / Front Right (`BL/BR/SL/SR = 0.0`) in surround modes.
+- **Near-Player 3D Front-Snap (`System::set3DListenerAttributes` + `Channel::set3DAttributes` hooks):** Detects 3D sounds spawned right on top of the player (`dist < 45` units, such as your own gunshots, wrench, and plasmids) and snaps their effective 3D position slightly in front of the listener while zeroing rear/side mix—leaving distant 3D world sounds (Splicers behind you, etc.) untouched.
+- **Zeroed Rear/Side Bleed on `set3DPanLevel < 1.0`:** Updates `mix407()` in surround modes to keep Back Left, Back Right, Side Left, and Side Right at `0.0`.
+- **Configurable INI Options:** Adds `SurroundFrontFix=1|0` under `[Audio]` and `[Debug] LogFile=1|0` in `BioshockRemasteredAudioFix.ini`.
+- **Clang + VS 2022 BuildTools Support:** Adds `build_clang.bat` alongside the original MinGW `build.bat`.
+
+## Upstream Features Included
 
 All changes are made in memory at runtime; no game file is modified.
 
 - Forwards every DirectSound export to the real `dsound.dll` in the Windows system folder.
-- Hooks FMOD Ex 4.44 (`fmodex.dll`, loaded by the game) exports to:
-  - add a freeverb DSP (same algorithm and the game's own presets as the original
-    2007 BioShock, which used FMOD 4.07) to the zone reverb channel groups the
-    Remaster still creates but leaves empty;
-  - reproduce the original FMOD 4.07 speaker levels and the original speaker mode.
-- Patches a few small code spots in `BioshockHD.exe` in memory (found by byte signature) so
-  the room-to-room sound path table is read in the right order (`zone_luts.h`) and, like
-  the original game, a sound with no path to the listener is not heard through walls.
-- Reads the Windows default audio device format (WASAPI, read-only) to pick the speaker
-  mode in software mode.
+- Hooks FMOD Ex 4.44 (`fmodex.dll`) exports to inject a Freeverb DSP (matching the original 2007 BioShock FMOD 4.07 algorithm and zone presets) into the empty zone reverb channel groups.
+- Patches `BioshockHD.exe` in memory by byte signature so the room-to-room sound path table is read in the right order (`zone_luts.h`) and sounds with no acoustic path to the listener do not bleed through walls.
+- Verified compatible with the 2026 Steam update of `BioshockHD.exe`.
 
-It does not touch the network, the registry, or files other than its own
-`BioshockRemasteredAudioFix.ini` next to the DLL (one setting: `HardwareMode=1|0`).
+## Installation
 
-## Files
-
-| File | Purpose |
-|---|---|
-| `audio_fix.c` | all the code |
-| `zone_luts.h` | per-level sound path table order (generated data) |
-| `dsound.def` | DirectSound export list |
-| `version.rc` | file version information |
-| `build.bat` | build script |
+1. Copy `dsound.dll` into your BioShock Remastered executable folder:
+   - Steam default: `...\steamapps\common\BioShock Remastered\Build\Final\`
+2. Launch the game. `BioshockRemasteredAudioFix.ini` will be created automatically on first run:
+   ```ini
+   [Audio]
+   HardwareMode=1
+   SurroundFrontFix=1
+   ```
+3. *(Optional)* To generate a diagnostic log (`BioshockRemasteredAudioFix.log`), add:
+   ```ini
+   [Debug]
+   LogFile=1
+   ```
+4. To uninstall, simply delete `dsound.dll` (and optionally `BioshockRemasteredAudioFix.ini`).
 
 ## Building
 
-Requirements: MinGW 32-bit (tested with MinGW.org GCC 6.3.0-1, `gcc` and `windres` in PATH).
-
+### Option A: Clang + Visual Studio 2022 BuildTools (x86)
+From an **x86 Native Tools Command Prompt** (`vcvars32.bat`):
+```bat
+build_clang.bat
 ```
+
+### Option B: MinGW 32-bit
+```bat
 build.bat
 ```
-
-or the same two commands by hand:
-
-```
-windres -O coff -o version.o version.rc
-gcc -O2 -Wall -shared -o dsound.dll audio_fix.c version.o dsound.def -Wl,--kill-at,--enable-stdcall-fixup,--no-insert-timestamp,--image-base=0x6a400000 -static-libgcc -s
-```
-
-The build is reproducible: with MinGW.org GCC 6.3.0-1 the result is byte-identical to the
-released `dsound.dll`, MD5 `99ad6b6b6919e13ef8dbff09ff92bd2d`.

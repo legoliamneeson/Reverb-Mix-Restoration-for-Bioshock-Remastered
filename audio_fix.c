@@ -40,7 +40,7 @@
 #include <string.h>
 #include <math.h>
 
-#define BRAF_VERSION "1.0"
+#define BRAF_VERSION "1.1"
 #define WAIT_MS 120000
 
 /* ------------------------------------------------------------------ log */
@@ -119,6 +119,7 @@ static struct {
     int hw_mode;             /* 1 = como o original com aceleracao de hardware (mixer de software estereo) */
     int hw_streams;          /* teste descartado: streams fora do reverb (medido: no original elas passam pelo reverb) */
     int spk_from_windows;    /* 1 = modo de alto-falantes pelo formato do Windows (como o FMOD 4.07) */
+    int surround_front_fix;  /* 1 = impede som 2D e tiros 3D em dist=0 de vazarem para caixas traseiras em 5.1/7.1 */
 } cfg;
 
 static const char DEFAULT_INI[] =
@@ -129,7 +130,11 @@ static const char DEFAULT_INI[] =
 ";     stereo mix, strong reverb (default)\r\n"
 "; 0 = like the original BioShock in software mode: the mix follows the\r\n"
 ";     Windows speaker setup (stereo, 5.1, 7.1), weaker reverb\r\n"
-"HardwareMode=1\r\n";
+"HardwareMode=1\r\n"
+"; 1 = keep 2D sounds and player-origin 3D sounds (gunshots/plasmids) on the\r\n"
+";     front soundstage in 5.1/7.1/Atmos instead of bleeding into rear speakers\r\n"
+"; 0 = upstream FMOD 4.07 surround matrix (allows rear bleed on 2D/near sounds)\r\n"
+"SurroundFrontFix=1\r\n";
 
 static float clampf(float v, float lo, float hi)
 {
@@ -156,6 +161,7 @@ static void load_config(void)
         if (f) { fputs(DEFAULT_INI, f); fclose(f); }
     }
     cfg.hw_mode = GetPrivateProfileIntW(L"Audio", L"HardwareMode", 1, ini) != 0;
+    cfg.surround_front_fix = GetPrivateProfileIntW(L"Audio", L"SurroundFrontFix", 1, ini) != 0;
 
     /* Valores fixos: comportamento do BioShock original (sem opcoes) */
     cfg.reverb_on = 1;
@@ -177,7 +183,7 @@ static void load_config(void)
 #ifdef BRAF_DIAG
     cfg.log_file = 1;
 #else
-    cfg.log_file = 0;
+    cfg.log_file = GetPrivateProfileIntW(L"Debug", L"LogFile", 0, ini) != 0;
 #endif
     cfg.hw_streams = 0;
     cfg.stream2d_full = 1;
@@ -471,8 +477,11 @@ static void mix407(void *ch, const char *why)
         int d3 = (mode & 0x10) != 0;
         /* estereo (modo hardware do original: o mixer de software do 4.07 era estereo):
            so frente esq/dir 1.0 */
-        int r2 = d3 && g_spkmode >= 3 ? p_chSpeakerMix(ch, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 0, 0)
-                                      : p_chSpeakerMix(ch, 1.0f, 1.0f, 0, 0, 0, 0, 0, 0);
+        int r2 = d3 && g_spkmode >= 3
+            ? (cfg.surround_front_fix
+                ? p_chSpeakerMix(ch, 1.0f, 1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f)
+                : p_chSpeakerMix(ch, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 0, 0))
+            : p_chSpeakerMix(ch, 1.0f, 1.0f, 0, 0, 0, 0, 0, 0);
         if (InterlockedIncrement(&g_mix_logs) <= 60) {
             char nm[64] = "";
             if (p_soundGetName) p_soundGetName(snd, nm, sizeof nm);
@@ -480,6 +489,71 @@ static void mix407(void *ch, const char *why)
         }
     }
 }
+typedef struct { float x, y, z; } FmodVec;
+typedef int (__stdcall *SysListen_t)(void *, int, const FmodVec *, const FmodVec *, const FmodVec *, const FmodVec *);
+typedef int (__stdcall *Ch3DAttr_t)(void *, const FmodVec *, const FmodVec *);
+typedef int (__stdcall *SysPlay_t)(void *, int, void *, int, void **);
+static SysListen_t o_set3DListener;
+static Ch3DAttr_t o_set3DAttr;
+static SysPlay_t o_playSound;
+static FmodVec g_lpos, g_lfwd;
+static volatile int g_lpos_valid;
+static LONG g_play_logs, g_near_logs;
+
+static int __stdcall listener_hook(void *sys, int listener, const FmodVec *pos, const FmodVec *vel, const FmodVec *fwd, const FmodVec *up)
+{
+    if (listener == 0 && pos && fwd) {
+        g_lpos = *pos;
+        g_lfwd = *fwd;
+        g_lpos_valid = 1;
+    }
+    return o_set3DListener(sys, listener, pos, vel, fwd, up);
+}
+
+static int __stdcall set3dattr_hook(void *ch, const FmodVec *pos, const FmodVec *vel)
+{
+    FmodVec adj;
+    if (pos && g_spkmode >= 3 && g_lpos_valid) {
+        float dx = pos->x - g_lpos.x, dy = pos->y - g_lpos.y, dz = pos->z - g_lpos.z;
+        float dist = sqrtf(dx * dx + dy * dy + dz * dz);
+        if (dist < 45.0f) {
+            float flen = sqrtf(g_lfwd.x * g_lfwd.x + g_lfwd.y * g_lfwd.y + g_lfwd.z * g_lfwd.z);
+            if (flen > 0.001f) {
+                adj.x = g_lpos.x + (g_lfwd.x / flen) * 45.0f;
+                adj.y = g_lpos.y + (g_lfwd.y / flen) * 45.0f;
+                adj.z = g_lpos.z + (g_lfwd.z / flen) * 45.0f;
+                pos = &adj;
+            }
+            if (p_chSpeakerMix) p_chSpeakerMix(ch, 1.0f, 1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+            if (InterlockedIncrement(&g_near_logs) <= 40) {
+                float dot = dx * g_lfwd.x + dy * g_lfwd.y + dz * g_lfwd.z;
+                logf_("[front-snap] 3D near-player dist=%.1f dot=%.1f -> pushed forward", dist, dot);
+            }
+        }
+    }
+    return o_set3DAttr(ch, pos, vel);
+}
+
+static int __stdcall playsound_hook(void *sys, int chidx, void *snd, int paused, void **ch_out)
+{
+    int r = o_playSound(sys, chidx, snd, paused, ch_out);
+    if (r == 0 && ch_out && *ch_out && g_spkmode >= 3 && p_chGetMode && p_chSpeakerMix) {
+        unsigned cm = 0;
+        if (p_chGetMode(*ch_out, &cm) == 0) {
+            int is3d = (cm & 0x10) != 0;
+            if (!is3d) {
+                p_chSpeakerMix(*ch_out, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+            }
+            if (InterlockedIncrement(&g_play_logs) <= 40) {
+                int ty = 0, fm = 0, nch = 0, bits = 0;
+                if (snd && p_sndGetFormat) p_sndGetFormat(snd, &ty, &fm, &nch, &bits);
+                logf_("[playSound] %s nch=%d mode=0x%08x%s", is3d ? "3D" : "2D", nch, cm, is3d ? "" : " -> front-only");
+            }
+        }
+    }
+    return r;
+}
+
 static int __stdcall set3dpanlevel_hook(void *ch, float lvl)
 {
     int r = o_set3DPanLevel(ch, lvl);
@@ -786,6 +860,14 @@ static void install_fmod_hooks(void)
         p_chSpeakerMix = (ChMix_t)FMODFN(m, "?setSpeakerMix@Channel@FMOD@@QAG?AW4FMOD_RESULT@@MMMMMMMM@Z");
         o_set3DPanLevel = (ChPl_t)hook_export(m, "?set3DPanLevel@Channel@FMOD@@QAG?AW4FMOD_RESULT@@M@Z",
                                               "Channel::set3DPanLevel (niveis 4.07)", (void *)set3dpanlevel_hook);
+        if (cfg.surround_front_fix) {
+            o_set3DListener = (SysListen_t)hook_export(m, "?set3DListenerAttributes@System@FMOD@@QAG?AW4FMOD_RESULT@@HPBUFMOD_VECTOR@@000@Z",
+                                                       "System::set3DListenerAttributes", (void *)listener_hook);
+            o_set3DAttr = (Ch3DAttr_t)hook_export(m, "?set3DAttributes@Channel@FMOD@@QAG?AW4FMOD_RESULT@@PBUFMOD_VECTOR@@0@Z",
+                                                  "Channel::set3DAttributes (front-snap)", (void *)set3dattr_hook);
+            o_playSound = (SysPlay_t)hook_export(m, "?playSound@System@FMOD@@QAG?AW4FMOD_RESULT@@W4FMOD_CHANNELINDEX@@PAVSound@2@_NPAPAVChannel@2@@Z",
+                                                 "System::playSound (2D front-only)", (void *)playsound_hook);
+        }
     }
     if (cfg.hw_streams && cfg.reverb_on) {
         p_sndGetMode = (SndMode_t)FMODFN(m, "?getMode@Sound@FMOD@@QAG?AW4FMOD_RESULT@@PAI@Z");
