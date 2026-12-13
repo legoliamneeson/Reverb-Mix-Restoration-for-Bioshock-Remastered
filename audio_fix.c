@@ -41,7 +41,7 @@
 #include <math.h>
 #include "spatial_atmos.h"
 
-#define BRAF_VERSION "1.4"
+#define BRAF_VERSION "1.5.1"
 #define WAIT_MS 120000
 
 /* ------------------------------------------------------------------ log */
@@ -172,6 +172,8 @@ static void load_config(void)
     cfg.hw_mode = GetPrivateProfileIntW(L"Audio", L"HardwareMode", 1, ini) != 0;
     cfg.surround_front_fix = GetPrivateProfileIntW(L"Audio", L"SurroundFrontFix", 1, ini) != 0;
     cfg.spatial_atmos = GetPrivateProfileIntW(L"Audio", L"SpatialAtmos", 0, ini) != 0;
+    atmos_set_height_gain(GetPrivateProfileIntW(L"Audio", L"HeightAmbience", 65, ini) / 100.0f);
+    atmos_set_center_fill(GetPrivateProfileIntW(L"Audio", L"CenterFill", 18, ini) / 100.0f);
     cfg.hrtf_on = cfg.spatial_atmos ? 0 : (GetPrivateProfileIntW(L"Audio", L"HRTF", 0, ini) != 0);
 
     /* Valores fixos: comportamento do BioShock original (sem opcoes) */
@@ -263,7 +265,7 @@ typedef struct {
     Comb cl[NCOMB], cr[NCOMB];
     Allp al[NALLP], ar[NALLP];
     float p[6];
-    float gain, fb, damp1, damp2, wet1, wet2, dry;
+    float gain, fb, damp1, damp2, wet1, wet2, dry, wet_ramp;
     int zone;
 } Verb;
 
@@ -382,8 +384,10 @@ static int __stdcall verb_read(DspState *st, float *in, float *out, unsigned len
             ol = allp_run(&v->al[i], ol);
             orr = allp_run(&v->ar[i], orr);
         }
-        po[0] = ol * v->wet1 + orr * v->wet2 + L * v->dry;
-        if (outch > 1) po[1] = orr * v->wet1 + ol * v->wet2 + R * v->dry;
+        /* Fade in the new room return without changing the direct voice. */
+        v->wet_ramp += (1.0f - v->wet_ramp) * 0.0007f;
+        po[0] = (ol * v->wet1 + orr * v->wet2) * v->wet_ramp + L * v->dry;
+        if (outch > 1) po[1] = (orr * v->wet1 + ol * v->wet2) * v->wet_ramp + R * v->dry;
         /* FMOD 4.07: so os canais 0 e 1 passam pelo freeverb; os outros (centro, LFE,
            traseiros) sao copiados sem mudanca (memcpy antes do processreplace) */
         for (c = 2; c < outch; c++) po[c] = c < inch ? pi[c] : 0;
@@ -518,7 +522,7 @@ static volatile int g_lpos_valid;
 static LONG g_play_logs, g_near_logs, g_hrtf_logs;
 
 /* ---- Per-source 3D Spherical HRTF (Woodworth ITD + Brown-Duda ILD + Pinna Elevation) ---- */
-#define HRTF_SLOTS 32
+#define HRTF_SLOTS ATMOS_MAX_VOICES
 #define HRTF_DLY_N 64
 
 typedef struct {
@@ -527,7 +531,7 @@ typedef struct {
     void *ch;
     volatile float px, py, pz;
     volatile float pan_level;
-    float cur_gain;
+    float cur_gain, bed_send;
     volatile int pos_valid;
     float dly[HRTF_DLY_N];
     int wpos;
@@ -605,14 +609,14 @@ static int __stdcall hrtf_dsp_read(DspState *st, float *in, float *out, unsigned
                     rx /= rl; ry /= rl; rz /= rl;
                     float dx = s->px - lp.x, dy = s->py - lp.y, dz = s->pz - lp.z;
                     float dist = sqrtf(dx * dx + dy * dy + dz * dz);
-                    /* Smoothstep blend from front-center (dist<=45) to full 3D (dist>=110)
-                       on a crisp 1.2m..2.5m sphere + 1.8x vertical height boost for up-firing Atmos drivers */
-                    float t = clampf((dist - 45.0f) / 65.0f, 0.0f, 1.0f);
+                    /* Smoothstep blend from front-center (dist<=15) to full 3D (dist>=70)
+                       on a crisp 1.2m..2.5m sphere + curved vertical projection for up-firing Atmos drivers */
+                    float t = clampf((dist - 15.0f) / 55.0f, 0.0f, 1.0f);
                     t = t * t * (3.0f - 2.0f * t);
                     float dm = clampf(dist * 0.015f, 1.2f, 2.5f);
                     float scale = (dist > 1e-4f) ? (dm / dist) : 0.0f;
                     float tx = (dx * rx + dy * ry + dz * rz) * scale;
-                    float ty = (dx * lu.x + dy * lu.y + dz * lu.z) * scale * 1.8f;
+                    float ty = (dx * lu.x + dy * lu.y + dz * lu.z) * scale;
                     float tz = -(dx * lf.x + dy * lf.y + dz * lf.z) * scale;
                     sx = tx * t;
                     sy = ty * t;
@@ -621,36 +625,8 @@ static int __stdcall hrtf_dsp_read(DspState *st, float *in, float *out, unsigned
                 }
             }
         }
-        {
-            /* Smoothly slew gain from 0.0 -> 1.0 on new sounds + tanhf soft-clip */
-            float cg = s->cur_gain;
-            float tmp[1024];
-            unsigned off = 0;
-            while (off < len) {
-                unsigned blk = len - off;
-                unsigned k;
-                if (blk > 1024) blk = 1024;
-                for (k = 0; k < blk; k++) {
-                    cg += (1.0f - cg) * 0.01f;
-                    float v = in[(size_t)(off + k) * (size_t)inch] * cg;
-                    if (v > 0.95f || v < -0.95f) v = tanhf(v);
-                    tmp[k] = v;
-                }
-                atmos_push_obj(slot_idx, tmp, blk, 1, sx, sy, sz, valid);
-                off += blk;
-            }
-            s->cur_gain = cg;
-        }
-        /* Keep a light (-22 dB) send into the zone reverb group so 3D Atmos objects
-           stay crisp & pronounced while still exciting Rapture's Freeverb + 7.1.4 overhead bed */
-        for (n = 0; n < len; n++) {
-            float rev = in[(size_t)n * (size_t)inch] * 0.08f;
-            float *po = out + (size_t)n * (size_t)outch;
-            int c;
-            po[0] = rev;
-            if (outch > 1) po[1] = rev;
-            for (c = 2; c < outch; c++) po[c] = 0.0f;
-        }
+        atmos_mix_source(slot_idx, in, out, len, inch, outch, sx, sy, sz, valid,
+                         1.0f, &s->cur_gain, &s->bed_send);
         return 0;
     }
 
@@ -782,10 +758,10 @@ static DspDesc g_hrtf_desc = {
 static void hrtf_init_pool(void *sys)
 {
     void *master = NULL;
-    int i, ok = 0, limit = HRTF_SLOTS;
+    int i, ok = 0, limit = 32;
     if ((!cfg.hrtf_on && !g_atmos_on) || !sys || !p_hrtfCreateCG || !p_createDSP || !p_cgAddDSP || !p_hrtfCgAddGroup) return;
     if (g_atmos_on) {
-        limit = atmos_max_dyn();
+        limit = ATMOS_MAX_VOICES;
         if (limit > HRTF_SLOTS) limit = HRTF_SLOTS;
         if (limit <= 0) return;
     }
@@ -837,7 +813,7 @@ static HrtfSlot *hrtf_acquire_slot(void *ch)
     if (!slot) {
         for (i = 0; i < g_pool_slots; i++) {
             unsigned char playing = 0;
-            if (!g_hrtf[i].cg) continue;
+            if (!g_hrtf[i].cg || (g_atmos_on && atmos_obj_pending(i))) continue;
             if (!g_hrtf[i].ch || (p_hrtfChIsPlaying && (p_hrtfChIsPlaying(g_hrtf[i].ch, &playing) != 0 || !playing))) {
                 slot = &g_hrtf[i];
                 break;
@@ -845,6 +821,8 @@ static HrtfSlot *hrtf_acquire_slot(void *ch)
         }
     }
     if (slot) {
+        if (g_atmos_on) atmos_reset_obj((int)(slot - g_hrtf));
+        slot->bed_send = 0.70f;
         slot->ch = ch;
         slot->pos_valid = 0;
         slot->pan_level = 1.0f;
@@ -896,12 +874,13 @@ static int __stdcall set3dattr_hook(void *ch, const FmodVec *pos, const FmodVec 
     if (pos && cfg.surround_front_fix && g_spkmode >= 3 && g_lpos_valid) {
         float dx = pos->x - g_lpos.x, dy = pos->y - g_lpos.y, dz = pos->z - g_lpos.z;
         float dist = sqrtf(dx * dx + dy * dy + dz * dz);
-        if (dist < 45.0f) {
+        float snap = g_atmos_on ? 15.0f : 45.0f;
+        if (dist < snap) {
             float flen = sqrtf(g_lfwd.x * g_lfwd.x + g_lfwd.y * g_lfwd.y + g_lfwd.z * g_lfwd.z);
             if (flen > 0.001f) {
-                adj.x = g_lpos.x + (g_lfwd.x / flen) * 45.0f;
-                adj.y = g_lpos.y + (g_lfwd.y / flen) * 45.0f;
-                adj.z = g_lpos.z + (g_lfwd.z / flen) * 45.0f;
+                adj.x = g_lpos.x + (g_lfwd.x / flen) * snap;
+                adj.y = g_lpos.y + (g_lfwd.y / flen) * snap;
+                adj.z = g_lpos.z + (g_lfwd.z / flen) * snap;
                 pos = &adj;
             }
             if (p_chSpeakerMix) p_chSpeakerMix(ch, 1.0f, 1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f);
@@ -933,7 +912,7 @@ static int __stdcall playsound_hook(void *sys, int chidx, void *snd, int paused,
                         logf_("[%s] 3D mono atribuido ao slot %d", g_atmos_on ? "SpatialAtmos" : "HRTF", (int)(s - g_hrtf));
                 }
             } else if (cfg.surround_front_fix && g_spkmode >= 3 && p_chSpeakerMix) {
-                if (!is3d) {
+                if (!is3d && nch <= 2) {
                     p_chSpeakerMix(*ch_out, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
                 }
                 if (InterlockedIncrement(&g_play_logs) <= 40) {
@@ -1043,13 +1022,16 @@ static int __stdcall init_hook(void *sys, int maxch, unsigned flags, void *extra
         if (cfg.spatial_atmos) {
             if (atmos_start(g_rate, logf_)) {
                 void *master = NULL, *bed_dsp = NULL, *conn = NULL;
-                g_atmos_on = 1;
                 if (p_hrtfGetMasterCG && p_hrtfGetMasterCG(sys, &master) == 0 && master &&
                     p_createDSP && p_createDSP(sys, &g_atmos_bed_desc, &bed_dsp) == 0 && bed_dsp &&
                     p_cgAddDSP && p_cgAddDSP(master, bed_dsp, &conn) == 0) {
                     logf_("[ok] [SpatialAtmos] Master 7.1 bed tap conectado");
+                    g_atmos_on = 1;
+                    hrtf_init_pool(sys);
+                } else {
+                    logf_("[SpatialAtmos] Master tap unavailable; retaining native FMOD");
+                    atmos_stop();
                 }
-                hrtf_init_pool(sys);
             }
         } else if (cfg.hrtf_on) {
             hrtf_init_pool(sys);

@@ -1,7 +1,10 @@
 #ifndef SPATIAL_ATMOS_H
 #define SPATIAL_ATMOS_H
 
-#define ATMOS_MAX_DYN 16
+#define ATMOS_MAX_DYN  16
+#define ATMOS_POSITIONAL_VOICES 64
+#define ATMOS_MAX_VOICES (ATMOS_POSITIONAL_VOICES + 8)
+#define ATMOS_MAX_BEDS 1
 
 typedef void (*atmos_log_fn)(const char *fmt, ...);
 
@@ -10,8 +13,13 @@ void atmos_stop(void);
 int  atmos_is_active(void);
 int  atmos_max_dyn(void);
 
+void atmos_set_center_fill(float gain);
+void atmos_set_height_gain(float gain);
 void atmos_push_bed(const float *interleaved, unsigned frames, int nch);
-void atmos_push_obj(int slot, const float *in, unsigned frames, int stride,
-                    float sx, float sy, float sz, int valid);
+void atmos_mix_source(int slot, const float *in, float *out, unsigned len,
+                      int inch, int outch, float x, float y, float z, int valid,
+                      float gain, float *current, float *send);
+int atmos_obj_pending(int slot);
+void atmos_reset_obj(int slot);
 
 #endif
