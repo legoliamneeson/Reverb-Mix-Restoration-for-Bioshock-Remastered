@@ -4,7 +4,7 @@ A fork of [VictorFadel06/Reverb-Mix-Restoration-for-Bioshock-Remastered](https:/
 
 All original reverb, occlusion, and mix restoration work is credited to **VictorFadel06**. This fork adds surround-sound fixes for **Quad, 5.1, 7.1, and Dolby Atmos** setups where player gunshots and 2D sounds bleed into the rear speakers.
 
-## v1.5.1 spatial mix
+## v1.5.2 spatial mix
 
 [Mix settings and routing](Mix-notes.md) cover smoother turns, height ambience, center recovery and the 72-voice pool. To build the 32-bit proxy, run `build_clang.bat` from an x86 Visual Studio developer prompt with Clang and the Windows SDK installed.
 

@@ -1,7 +1,7 @@
 #include <winver.h>
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION 1,5,1,0
-PRODUCTVERSION 1,5,1,0
+FILEVERSION 1,5,2,0
+PRODUCTVERSION 1,5,2,0
 FILEOS VOS_NT_WINDOWS32
 FILETYPE VFT_DLL
 BEGIN
@@ -10,11 +10,11 @@ BEGIN
     BLOCK "040904b0"
     BEGIN
       VALUE "FileDescription", "Reverb & Mix Restoration for BioShock Remastered + 7.1.4 Dolby Atmos & 3D HRTF (dsound.dll)"
-      VALUE "FileVersion", "1.5.1"
+      VALUE "FileVersion", "1.5.2"
       VALUE "InternalName", "dsound"
       VALUE "OriginalFilename", "dsound.dll"
       VALUE "ProductName", "Reverb & Mix Restoration for BioShock Remastered"
-      VALUE "ProductVersion", "1.5.1"
+      VALUE "ProductVersion", "1.5.2"
     END
   END
   BLOCK "VarFileInfo"

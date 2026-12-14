@@ -172,15 +172,16 @@ void atmos_mix_source(int slot, const float *in, float *out, unsigned len,
     float radius = sqrtf(x*x + y*y + z*z);
     float horizontal = sqrtf(x*x + z*z);
     float elevation = radius > 0.001f ? y/radius : 0;
-    if (elevation > 0.08f && horizontal > 0.001f) {
-        float t = fminf(1, (elevation-0.08f)/0.62f);
-        float up = 0.08f + 0.9161947f*powf(t, 0.65f);
-        float scale = radius*sqrtf(1-up*up)/horizontal;
-        x *= scale; z *= scale; y = radius*up;
+    if (elevation > 0.05f && horizontal > 0.001f) {
+        float t = fminf(1.0f, (elevation - 0.05f) / 0.60f);
+        float up = 0.05f + 0.935f * powf(t, 0.72f);
+        float scale = radius * sqrtf(fmaxf(0.0f, 1.0f - up * up)) / horizontal;
+        x *= scale; z *= scale; y = radius * up;
     }
     if (!valid || radius < 0.001f) { x=0; y=0; z=-1; }
-    float lift = fminf(1, fmaxf(0, (elevation-0.08f)/0.55f));
-    float target = gain*(1+0.15f*lift);
+    float lift = fminf(1.0f, fmaxf(0.0f, (elevation - 0.05f) / 0.55f));
+    lift = lift * lift * (3.0f - 2.0f * lift);
+    float target = gain * (1.0f + 0.25f * lift);
     DWORD stamp = (DWORD)o->rendered_ms;
     int live = stamp && GetTickCount()-stamp <= 45 && o->rendered_generation == o->generation;
     float direct = live ? 0.08f : 0.70f;
@@ -193,10 +194,10 @@ void atmos_mix_source(int slot, const float *in, float *out, unsigned len,
     if (!room) direct = 0.70f;
     for (unsigned n=0; n<len; n++) {
         float sample = in[(size_t)n*inch];
-        cg += (target-cg)*(target>cg ? 0.04f : 0.008f);
-        sg += (direct-sg)*(direct>sg ? 0.025f : 0.004f);
+        cg += (target-cg)*(target>cg ? 0.03f : 0.006f);
+        sg += (direct-sg)*(direct>sg ? 0.015f : 0.003f);
         float v = sample*cg;
-        if (fabsf(v)>0.90f) v=copysignf(0.90f+0.10f*tanhf((fabsf(v)-0.90f)*10),v);
+        if (fabsf(v)>0.82f) v=copysignf(0.82f+0.13f*tanhf((fabsf(v)-0.82f)*7.5f),v);
         if (fabsf(v)>1e-7f) audible=1;
         if (room) o->ring[((unsigned)wr+n)&ATMOS_RING_MASK]=v;
         float *p = out+(size_t)n*outch;
@@ -339,6 +340,7 @@ static DWORD WINAPI atmos_thread(LPVOID unused)
     SetEvent(g_init_ev);
 
     /* Activate static bed objects inside first update loop */
+    int first_tick_logged = 0;
     while (!g_stop) {
         DWORD w = WaitForSingleObject(ev, 50);
         UINT32 avail_dyn = 0, frames = 0;
@@ -348,6 +350,10 @@ static DWORD WINAPI atmos_thread(LPVOID unused)
         if (FAILED(hr)) {
             for (i = 0; i < ATMOS_MAX_VOICES; i++) InterlockedExchange(&g_objs[i].rendered_ms, 0);
             continue;
+        }
+        if (!first_tick_logged) {
+            first_tick_logged = 1;
+            alog("[SpatialAtmos] first tick: avail_dyn=%u frames=%u", (unsigned)avail_dyn, (unsigned)frames);
         }
 
         LONG generation[ATMOS_MAX_VOICES] = {0};
@@ -403,7 +409,7 @@ static DWORD WINAPI atmos_thread(LPVOID unused)
             static float extra[ATMOS_BED_CH][ATMOS_RING_FRAMES];
 
             UINT32 extra_len = 0, voices = 0;
-            float pan_step = 1.0f - expf(-1.0f / (0.035f * g_sr));
+            float pan_step = 1.0f - expf(-1.0f / (0.065f * g_sr));
             for (int j = (int)max_dyn; j < ATMOS_MAX_VOICES; j++) {
                 AtmosObjBuf *o = &g_objs[j];
                 generation[j] = o->generation;
@@ -621,9 +627,9 @@ static DWORD WINAPI atmos_thread(LPVOID unused)
                         o->cur_init=1;
                     } else {
                         float dt = (float)frames/g_sr;
-                        float alpha = 1.0f-expf(-dt/0.045f);
+                        float alpha = 1.0f-expf(-dt/0.075f);
                         float delta = remainderf(az-o->azimuth,6.283185307f);
-                        float limit = 34.9f*dt;
+                        float limit = 24.0f*dt;
                         o->azimuth += fminf(limit,fmaxf(-limit,delta*alpha));
                         o->elevation += (el-o->elevation)*alpha;
                         o->radius += (r-o->radius)*alpha;
@@ -665,7 +671,7 @@ static DWORD WINAPI atmos_thread(LPVOID unused)
                 }
 
 
-                if (dyn_idle[i] > 40) {
+                if (dyn_idle[i] > 100) {
                     ISpatialAudioObject_SetEndOfStream(dyn_obj[i], 0);
                     ISpatialAudioObject_Release(dyn_obj[i]);
                     dyn_obj[i] = NULL;

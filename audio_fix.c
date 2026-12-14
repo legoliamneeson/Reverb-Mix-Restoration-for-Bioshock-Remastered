@@ -41,7 +41,7 @@
 #include <math.h>
 #include "spatial_atmos.h"
 
-#define BRAF_VERSION "1.5.1"
+#define BRAF_VERSION "1.5.2"
 #define WAIT_MS 120000
 
 /* ------------------------------------------------------------------ log */
@@ -609,11 +609,11 @@ static int __stdcall hrtf_dsp_read(DspState *st, float *in, float *out, unsigned
                     rx /= rl; ry /= rl; rz /= rl;
                     float dx = s->px - lp.x, dy = s->py - lp.y, dz = s->pz - lp.z;
                     float dist = sqrtf(dx * dx + dy * dy + dz * dz);
-                    /* Smoothstep blend from front-center (dist<=15) to full 3D (dist>=70)
-                       on a crisp 1.2m..2.5m sphere + curved vertical projection for up-firing Atmos drivers */
-                    float t = clampf((dist - 15.0f) / 55.0f, 0.0f, 1.0f);
+                    /* Smoothstep blend from front-center (dist<=12 UU) to full 3D (dist>=50 UU)
+                       on a tight 1.0m..1.8m dome sphere for crisp Atmos height separation */
+                    float t = clampf((dist - 12.0f) / 38.0f, 0.0f, 1.0f);
                     t = t * t * (3.0f - 2.0f * t);
-                    float dm = clampf(dist * 0.015f, 1.2f, 2.5f);
+                    float dm = clampf(dist * 0.012f, 1.0f, 1.8f);
                     float scale = (dist > 1e-4f) ? (dm / dist) : 0.0f;
                     float tx = (dx * rx + dy * ry + dz * rz) * scale;
                     float ty = (dx * lu.x + dy * lu.y + dz * lu.z) * scale;
