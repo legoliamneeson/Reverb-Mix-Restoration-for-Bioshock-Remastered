@@ -142,8 +142,13 @@ static const char DEFAULT_INI[] =
 ";     (forces stereo binaural output; keep 0 for surround speakers / soundbars)\r\n"
 "HRTF=0\r\n"
 "; 1 = Windows Spatial Audio / Dolby Atmos 3D objects (with height!) + 7.1 bed\r\n"
-";     for Dolby Atmos soundbars/home theater (auto-falls back if Atmos inactive)\r\n"
-"SpatialAtmos=0\r\n";
+";     for Dolby Atmos Home Theater OR Dolby Atmos for Headphones (auto-falls back if inactive)\r\n"
+"SpatialAtmos=0\r\n"
+"; OutputMode: Auto | HomeTheater | Headphones\r\n"
+";   Auto        = automatically detects Dolby Atmos for Headphones vs Home Theater\r\n"
+";   Headphones  = natural elevation, crisp 25ms turns, 0% height bleed, 0% center fill, 64 dynamic objects\r\n"
+";   HomeTheater = soundbar/AVR elevation lift, height ambience bed, center fill\r\n"
+"OutputMode=Auto\r\n";
 
 static float clampf(float v, float lo, float hi)
 {
@@ -172,6 +177,16 @@ static void load_config(void)
     cfg.hw_mode = GetPrivateProfileIntW(L"Audio", L"HardwareMode", 1, ini) != 0;
     cfg.surround_front_fix = GetPrivateProfileIntW(L"Audio", L"SurroundFrontFix", 1, ini) != 0;
     cfg.spatial_atmos = GetPrivateProfileIntW(L"Audio", L"SpatialAtmos", 0, ini) != 0;
+    {
+        wchar_t mode_buf[64] = {0};
+        GetPrivateProfileStringW(L"Audio", L"OutputMode", L"Auto", mode_buf, 64, ini);
+        if (_wcsicmp(mode_buf, L"Headphones") == 0 || _wcsicmp(mode_buf, L"Headphone") == 0 || wcscmp(mode_buf, L"2") == 0)
+            atmos_set_output_mode(ATMOS_MODE_HEADPHONES);
+        else if (_wcsicmp(mode_buf, L"HomeTheater") == 0 || _wcsicmp(mode_buf, L"Speakers") == 0 || wcscmp(mode_buf, L"1") == 0)
+            atmos_set_output_mode(ATMOS_MODE_HOME_THEATER);
+        else
+            atmos_set_output_mode(ATMOS_MODE_AUTO);
+    }
     atmos_set_height_gain(GetPrivateProfileIntW(L"Audio", L"HeightAmbience", 65, ini) / 100.0f);
     atmos_set_center_fill(GetPrivateProfileIntW(L"Audio", L"CenterFill", 18, ini) / 100.0f);
     cfg.hrtf_on = cfg.spatial_atmos ? 0 : (GetPrivateProfileIntW(L"Audio", L"HRTF", 0, ini) != 0);

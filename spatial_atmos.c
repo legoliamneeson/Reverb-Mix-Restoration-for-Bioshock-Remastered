@@ -98,7 +98,18 @@ void atmos_set_height_gain(float gain)
 static volatile int g_active;
 static volatile int g_stop;
 static volatile int g_max_dyn;
+static volatile int g_output_mode = ATMOS_MODE_AUTO;
+static volatile int g_is_headphones = 0;
 static int g_sr = 48000;
+
+void atmos_set_output_mode(int mode)
+{
+    if (mode != ATMOS_MODE_HOME_THEATER && mode != ATMOS_MODE_HEADPHONES)
+        mode = ATMOS_MODE_AUTO;
+    g_output_mode = mode;
+}
+
+int atmos_is_headphones(void) { return g_is_headphones; }
 static atmos_log_fn g_log;
 static HANDLE g_thread;
 static HANDLE g_init_ev;
@@ -172,15 +183,18 @@ void atmos_mix_source(int slot, const float *in, float *out, unsigned len,
     float radius = sqrtf(x*x + y*y + z*z);
     float horizontal = sqrtf(x*x + z*z);
     float elevation = radius > 0.001f ? y/radius : 0;
-    if (elevation > 0.05f && horizontal > 0.001f) {
-        float t = fminf(1.0f, (elevation - 0.05f) / 0.60f);
-        float up = 0.05f + 0.935f * powf(t, 0.72f);
-        float scale = radius * sqrtf(fmaxf(0.0f, 1.0f - up * up)) / horizontal;
-        x *= scale; z *= scale; y = radius * up;
+    float lift = 0.0f;
+    if (!g_is_headphones) {
+        if (elevation > 0.05f && horizontal > 0.001f) {
+            float t = fminf(1.0f, (elevation - 0.05f) / 0.60f);
+            float up = 0.05f + 0.935f * powf(t, 0.72f);
+            float scale = radius * sqrtf(fmaxf(0.0f, 1.0f - up * up)) / horizontal;
+            x *= scale; z *= scale; y = radius * up;
+        }
+        lift = fminf(1.0f, fmaxf(0.0f, (elevation - 0.05f) / 0.55f));
+        lift = lift * lift * (3.0f - 2.0f * lift);
     }
     if (!valid || radius < 0.001f) { x=0; y=0; z=-1; }
-    float lift = fminf(1.0f, fmaxf(0.0f, (elevation - 0.05f) / 0.55f));
-    lift = lift * lift * (3.0f - 2.0f * lift);
     float target = gain * (1.0f + 0.25f * lift);
     DWORD stamp = (DWORD)o->rendered_ms;
     int live = stamp && GetTickCount()-stamp <= 45 && o->rendered_generation == o->generation;
@@ -282,6 +296,11 @@ static DWORD WINAPI atmos_thread(LPVOID unused)
     if (max_dyn > ATMOS_MAX_DYN) max_dyn = ATMOS_MAX_DYN;
 
     ISpatialAudioClient_GetNativeStaticObjectTypeMask(sac, &static_mask);
+    {
+        int detected_hp = (max_dyn >= 64) || (((unsigned)static_mask & 0x3C000u) != 0);
+        g_is_headphones = (g_output_mode == ATMOS_MODE_HEADPHONES) ||
+                          (g_output_mode == ATMOS_MODE_AUTO && detected_hp);
+    }
     for (c = 0; c < ATMOS_BED_CH; c++) {
         if (static_mask & BED_TYPES[c]) want_mask |= BED_TYPES[c];
     }
@@ -335,8 +354,9 @@ static DWORD WINAPI atmos_thread(LPVOID unused)
 
     g_max_dyn = (int)max_dyn;
     g_active = 1;
-    alog("[ok] [SpatialAtmos] Active! staticMask=0x%x, maxDynObjects=%u, rate=%lu Hz",
-         (unsigned)want_mask, (unsigned)max_dyn, (unsigned long)wfx.nSamplesPerSec);
+    alog("[ok] [SpatialAtmos] Active! mode=%s (cfg=%d) staticMask=0x%x, maxDynObjects=%u, rate=%lu Hz",
+         g_is_headphones ? "Headphones (Dolby Atmos for Headphones)" : "HomeTheater",
+         g_output_mode, (unsigned)want_mask, (unsigned)max_dyn, (unsigned long)wfx.nSamplesPerSec);
     SetEvent(g_init_ev);
 
     /* Activate static bed objects inside first update loop */
@@ -388,7 +408,8 @@ static DWORD WINAPI atmos_thread(LPVOID unused)
                 copy[bi] = (avail > 0) ? ((UINT32)avail < frames ? (UINT32)avail : frames) : 0;
                 AtmosBedBuf *bed = &g_beds[bi];
                 fill_start[bi] = bed->fill;
-                if (g_center_fill > 0 && copy[bi]) {
+                float eff_center_fill = g_is_headphones ? 0.0f : g_center_fill;
+                if (eff_center_fill > 0 && copy[bi]) {
                     /* Extract shared front content only on center-silent streams. */
                     float mid = 0, side = 0, fc = 0;
                     for (UINT32 f = 0; f < copy[bi]; f++) {
@@ -397,7 +418,7 @@ static DWORD WINAPI atmos_thread(LPVOID unused)
                         side += (p[0]-p[1]) * (p[0]-p[1]);
                         fc += p[2]*p[2];
                     }
-                    float target = fc < 1e-8f ? g_center_fill * fmaxf(0, (mid-side)/(mid+side+1e-9f)) : 0;
+                    float target = fc < 1e-8f ? eff_center_fill * fmaxf(0, (mid-side)/(mid+side+1e-9f)) : 0;
                     bed->fill += (target - bed->fill) * (target > bed->fill ? 0.12f : 1.0f);
                 } else bed->fill = 0;
                 bed->played += copy[bi];
@@ -538,7 +559,8 @@ static DWORD WINAPI atmos_thread(LPVOID unused)
                             }
                             float hp = 0.94f * (y1 + s - x1); /* ~480 Hz HPF */
                             x1 = s; y1 = hp;
-                            dst[f] = hp * g_height_gain * 0.22f;
+                            float eff_height = g_is_headphones ? 0.0f : g_height_gain;
+                            dst[f] = hp * eff_height * 0.22f;
                             if (f < extra_len) dst[f] += extra[c][f];
                             if (fabsf(dst[f]) > 0.95f)
                                 dst[f] = copysignf(0.95f+0.05f*tanhf((fabsf(dst[f])-0.95f)*20),dst[f]);
@@ -627,9 +649,10 @@ static DWORD WINAPI atmos_thread(LPVOID unused)
                         o->cur_init=1;
                     } else {
                         float dt = (float)frames/g_sr;
-                        float alpha = 1.0f-expf(-dt/0.075f);
+                        float tau = g_is_headphones ? 0.025f : 0.075f;
+                        float alpha = 1.0f-expf(-dt/tau);
                         float delta = remainderf(az-o->azimuth,6.283185307f);
-                        float limit = 24.0f*dt;
+                        float limit = (g_is_headphones ? 48.0f : 24.0f)*dt;
                         o->azimuth += fminf(limit,fmaxf(-limit,delta*alpha));
                         o->elevation += (el-o->elevation)*alpha;
                         o->radius += (r-o->radius)*alpha;
