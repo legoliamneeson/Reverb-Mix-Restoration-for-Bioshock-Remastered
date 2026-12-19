@@ -40,6 +40,12 @@
 #include <string.h>
 #include <math.h>
 #include "spatial_atmos.h"
+#include "steam_hrtf.h"
+
+static SteamHrtfEngine g_sh;
+static volatile int g_sh_ok;
+static wchar_t g_sh_dir[MAX_PATH];
+static char g_sh_sofa[MAX_PATH];
 
 #define BRAF_VERSION "1.5.2"
 #define WAIT_MS 120000
@@ -179,8 +185,17 @@ static void load_config(void)
     cfg.spatial_atmos = GetPrivateProfileIntW(L"Audio", L"SpatialAtmos", 0, ini) != 0;
     {
         wchar_t mode_buf[64] = {0};
+        wchar_t sofa_buf[MAX_PATH] = {0};
+        wcsncpy(g_sh_dir, ini, MAX_PATH - 1);
+        { wchar_t *sl = wcsrchr(g_sh_dir, L'\\'); if (sl) *(sl + 1) = L'\0'; }
+        GetPrivateProfileStringW(L"Audio", L"SteamHRTFSofa", L"", sofa_buf, MAX_PATH, ini);
+        if (sofa_buf[0]) WideCharToMultiByte(CP_UTF8, 0, sofa_buf, -1, g_sh_sofa, MAX_PATH, NULL, NULL);
         GetPrivateProfileStringW(L"Audio", L"OutputMode", L"Auto", mode_buf, 64, ini);
-        if (_wcsicmp(mode_buf, L"Headphones") == 0 || _wcsicmp(mode_buf, L"Headphone") == 0 || wcscmp(mode_buf, L"2") == 0)
+        if (_wcsicmp(mode_buf, L"SteamHRTF") == 0 || _wcsicmp(mode_buf, L"SteamAudio") == 0 ||
+            _wcsicmp(mode_buf, L"Steam") == 0 || _wcsicmp(mode_buf, L"HRTF") == 0 || wcscmp(mode_buf, L"3") == 0) {
+            cfg.spatial_atmos = 0;
+            cfg.hrtf_on = 1;
+        } else if (_wcsicmp(mode_buf, L"Headphones") == 0 || _wcsicmp(mode_buf, L"Headphone") == 0 || wcscmp(mode_buf, L"2") == 0)
             atmos_set_output_mode(ATMOS_MODE_HEADPHONES);
         else if (_wcsicmp(mode_buf, L"HomeTheater") == 0 || _wcsicmp(mode_buf, L"Speakers") == 0 || wcscmp(mode_buf, L"1") == 0)
             atmos_set_output_mode(ATMOS_MODE_HOME_THEATER);
@@ -189,7 +204,8 @@ static void load_config(void)
     }
     atmos_set_height_gain(GetPrivateProfileIntW(L"Audio", L"HeightAmbience", 65, ini) / 100.0f);
     atmos_set_center_fill(GetPrivateProfileIntW(L"Audio", L"CenterFill", 18, ini) / 100.0f);
-    cfg.hrtf_on = cfg.spatial_atmos ? 0 : (GetPrivateProfileIntW(L"Audio", L"HRTF", 0, ini) != 0);
+    if (!cfg.hrtf_on)
+        cfg.hrtf_on = cfg.spatial_atmos ? 0 : (GetPrivateProfileIntW(L"Audio", L"HRTF", 0, ini) != 0);
 
     /* Valores fixos: comportamento do BioShock original (sem opcoes) */
     cfg.reverb_on = 1;
@@ -554,6 +570,7 @@ typedef struct {
     float shLx1, shLy1, shRx1, shRy1;
     float bqLx1, bqLx2, bqLy1, bqLy2;
     float bqRx1, bqRx2, bqRy1, bqRy2;
+    SteamHrtfVoice sh_v;
 } HrtfSlot;
 
 static HrtfSlot g_hrtf[HRTF_SLOTS];
@@ -647,6 +664,54 @@ static int __stdcall hrtf_dsp_read(DspState *st, float *in, float *out, unsigned
 
     float sr = (float)(g_rate > 8000 ? g_rate : 48000);
     float pan = s->pan_level;
+
+    /* Valve Steam Audio 4.8.1 Measured Binaural HRTF (replaces analytic Woodworth/Brown-Duda when phonon.dll is loaded) */
+    if (g_sh_ok && s->sh_v.fx) {
+        float dx_u = 0.0f, dy_u = 0.0f, dz_u = -1.0f;
+        float blend = 0.0f;
+        if (s->pos_valid && g_lpos_valid && pan > 0.01f) {
+            FmodVec lp = g_lpos, lf = g_lfwd, lu = g_lup;
+            float fl = sqrtf(lf.x * lf.x + lf.y * lf.y + lf.z * lf.z);
+            float ul = sqrtf(lu.x * lu.x + lu.y * lu.y + lu.z * lu.z);
+            if (fl > 1e-4f && ul > 1e-4f) {
+                lf.x /= fl; lf.y /= fl; lf.z /= fl;
+                lu.x /= ul; lu.y /= ul; lu.z /= ul;
+                float rx = lu.y * lf.z - lu.z * lf.y;
+                float ry = lu.z * lf.x - lu.x * lf.z;
+                float rz = lu.x * lf.y - lu.y * lf.x;
+                float rl = sqrtf(rx * rx + ry * ry + rz * rz);
+                if (rl > 1e-4f) {
+                    rx /= rl; ry /= rl; rz /= rl;
+                    float ddx = s->px - lp.x, ddy = s->py - lp.y, ddz = s->pz - lp.z;
+                    float dist = sqrtf(ddx * ddx + ddy * ddy + ddz * ddz);
+                    if (dist >= 25.0f) {
+                        dx_u = (ddx * rx + ddy * ry + ddz * rz) / dist;
+                        dy_u = (ddx * lu.x + ddy * lu.y + ddz * lu.z) / dist;
+                        dz_u = -(ddx * lf.x + ddy * lf.y + ddz * lf.z) / dist;
+                        blend = clampf(pan, 0.0f, 1.0f);
+                    }
+                }
+            }
+        }
+        float mono_blk[512], lr_blk[1024];
+        unsigned off = 0;
+        while (off < len) {
+            unsigned blk = len - off;
+            if (blk > 512) blk = 512;
+            for (n = 0; n < blk; n++) mono_blk[n] = in[(size_t)(off + n) * (size_t)inch];
+            steam_hrtf_voice_process(&g_sh, &s->sh_v, mono_blk, lr_blk, blk, dx_u, dy_u, dz_u, blend, 1.0f, 0);
+            for (n = 0; n < blk; n++) {
+                float oL = lr_blk[n * 2 + 0], oR = lr_blk[n * 2 + 1];
+                float *po = out + (size_t)(off + n) * (size_t)outch;
+                po[0] = (oL > 0.95f || oL < -0.95f) ? tanhf(oL) : oL;
+                po[1] = (oR > 0.95f || oR < -0.95f) ? tanhf(oR) : oR;
+                { int c; for (c = 2; c < outch; c++) po[c] = 0.0f; }
+            }
+            off += blk;
+        }
+        return 0;
+    }
+
     float tgt_dL = 0.0f, tgt_dR = 0.0f;
     float gL = 1.0f, gR = 1.0f;         /* broadband ILD */
     float aL = 1.0f, aR = 1.0f;         /* Brown-Duda head-shadow alpha [0.14..1.0] */
@@ -779,6 +844,13 @@ static void hrtf_init_pool(void *sys)
         limit = ATMOS_MAX_VOICES;
         if (limit > HRTF_SLOTS) limit = HRTF_SLOTS;
         if (limit <= 0) return;
+    } else if (cfg.hrtf_on) {
+        g_sh_ok = steam_hrtf_init(&g_sh, g_sh_dir, g_rate > 8000 ? g_rate : 48000, g_sh_sofa);
+        if (g_sh_ok) {
+            limit = 48;
+            if (limit > HRTF_SLOTS) limit = HRTF_SLOTS;
+            logf_("[ok] Valve Steam Audio 4.8.1 Binaural HRTF loaded (%s)", g_sh.using_sofa ? g_sh_sofa : "MIT KEMAR");
+        }
     }
     g_pool_slots = limit;
     if (p_hrtfGetMasterCG) p_hrtfGetMasterCG(sys, &master);
@@ -796,6 +868,7 @@ static void hrtf_init_pool(void *sys)
                     g_hrtf[i].cg = cg;
                     g_hrtf[i].dsp = dsp;
                     g_hrtf[i].pan_level = 1.0f;
+                    if (g_sh_ok) steam_hrtf_voice_init(&g_sh, &g_hrtf[i].sh_v);
                     ok++;
                 }
             }
@@ -804,7 +877,8 @@ static void hrtf_init_pool(void *sys)
     g_hrtf_init_idx = -1;
     g_hrtf_ready = (ok > 0);
     LeaveCriticalSection(&g_hrtf_cs);
-    logf_("[ok] %s iniciado: %d/%d slots de canal prontos", g_atmos_on ? "SpatialAtmos 3D" : "HRTF 3D esferico", ok, limit);
+    logf_("[ok] %s iniciado: %d/%d slots de canal prontos",
+          g_atmos_on ? "SpatialAtmos 3D" : (g_sh_ok ? "Steam Audio 3D HRTF" : "HRTF 3D esferico (fallback)"), ok, limit);
 }
 
 static HrtfSlot *hrtf_find_slot(void *ch)
