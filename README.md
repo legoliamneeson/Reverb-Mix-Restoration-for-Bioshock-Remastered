@@ -4,7 +4,11 @@ A fork of [VictorFadel06/Reverb-Mix-Restoration-for-Bioshock-Remastered](https:/
 
 All original reverb, occlusion, and mix restoration work is credited to **VictorFadel06**. This fork adds surround-sound fixes for **Quad, 5.1, 7.1, and Dolby Atmos** setups where player gunshots and 2D sounds bleed into the rear speakers.
 
-## v1.5.2 spatial mix
+## v1.7.0 — Atmos Reverb Restoration, Zero-Latency Steam Audio & Stream Hardening
+
+- **Full Zone Freeverb Reverb in Dolby Atmos (`SpatialAtmos=1`):** Restores authentic Rapture zone Freeverb wet reverb on all 3D Atmos objects (previously attenuated by ~19 dB when routed through dynamic objects) with zero dry doubling.
+- **Zero-Latency Steam Audio 4.8.1 (`OutputMode=SteamHRTF`):** Direct 256-frame block fast path (0 ms added FIFO delay), thread-safe voice reset on slot reuse, NaN/Inf auto-recovery, AVX2 SIMD, smoothstep near-field blend (`12..50` UU), spherical head-turn smoothing, 64 voice slots, calibrated MIT KEMAR diffuse-field air-shelf (`SteamHRTFAirShelf=1`), and linked master stereo limiter + C1-continuous soft clip (eliminating the `tanh(0.95)` cliff pop).
+- **Hardened Windows Spatial Audio (`spatial_atmos.c`):** MMCSS `Pro Audio` scheduling + SSE FTZ/DAZ, automatic stream recovery on `AUDCLNT_E_DEVICE_INVALIDATED` / `SPTLAUDCLNT_E_RESOURCES_INVALIDATED` with instant FMOD unmuting, `IsActive()` checks, thread-safe `pending_reset`, 30 ms FMOD-aligned priming, 2nd-order Butterworth 350 Hz HPF overhead ambience, linked 8-ch bed & 4-ch overhead limiters, unit-sphere Home Theater positioning + below-floor elevation clamp, and optional `DynamicGainDb`/`BedGainDb`/`TurnSmoothingMs` controls.
 
 [Mix settings and routing](Mix-notes.md) cover smoother turns, height ambience, center recovery and the 72-voice pool. To build the 32-bit proxy, run `build_clang.bat` from an x86 Visual Studio developer prompt with Clang and the Windows SDK installed.
 

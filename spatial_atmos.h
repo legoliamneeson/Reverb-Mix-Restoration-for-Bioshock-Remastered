@@ -21,6 +21,9 @@ int  atmos_is_headphones(void);
 void atmos_set_output_mode(int mode);
 void atmos_set_center_fill(float gain);
 void atmos_set_height_gain(float gain);
+void atmos_set_dyn_gain_db(float db);
+void atmos_set_bed_gain_db(float db);
+void atmos_set_turn_smooth_ms(float ms);
 void atmos_push_bed(const float *interleaved, unsigned frames, int nch);
 void atmos_mix_source(int slot, const float *in, float *out, unsigned len,
                       int inch, int outch, float x, float y, float z, int valid,

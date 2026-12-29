@@ -43,11 +43,12 @@
 #include "steam_hrtf.h"
 
 static SteamHrtfEngine g_sh;
+static SteamHrtfMaster g_sh_master;
 static volatile int g_sh_ok;
 static wchar_t g_sh_dir[MAX_PATH];
 static char g_sh_sofa[MAX_PATH];
 
-#define BRAF_VERSION "1.5.2"
+#define BRAF_VERSION "1.7.0"
 #define WAIT_MS 120000
 
 /* ------------------------------------------------------------------ log */
@@ -129,6 +130,8 @@ static struct {
     int surround_front_fix;  /* 1 = impede som 2D e tiros 3D em dist=0 de vazarem para caixas traseiras em 5.1/7.1 */
     int hrtf_on;             /* 1 = HRTF 3D esferico por fonte (azimute + elevacao) para fones de ouvido */
     int spatial_atmos;       /* 1 = Windows Spatial Audio / Dolby Atmos 3D dynamic objects + 7.1 bed (soundbars) */
+    int steam_air_shelf;     /* 1 = calibrated MIT KEMAR diffuse-field air-shelf (+1.8 dB > 4.5 kHz) */
+    float turn_smooth_ms;    /* 0 = auto (25ms HP / 65ms HT; 20ms SteamHRTF) */
 } cfg;
 
 static const char DEFAULT_INI[] =
@@ -144,17 +147,28 @@ static const char DEFAULT_INI[] =
 ";     front soundstage in 5.1/7.1/Atmos instead of bleeding into rear speakers\r\n"
 "; 0 = upstream FMOD 4.07 surround matrix (allows rear bleed on 2D/near sounds)\r\n"
 "SurroundFrontFix=1\r\n"
-"; 1 = per-source 3D spherical HRTF (azimuth + vertical elevation) for HEADPHONES\r\n"
-";     (forces stereo binaural output; keep 0 for surround speakers / soundbars)\r\n"
+"; 1 = per-source 3D binaural HRTF for HEADPHONES (keep 0 for speakers/soundbars)\r\n"
 "HRTF=0\r\n"
-"; 1 = Windows Spatial Audio / Dolby Atmos 3D objects (with height!) + 7.1 bed\r\n"
+"; 1 = Windows Spatial Audio / Dolby Atmos 3D objects (with height!) + 7.1.4 bed\r\n"
 ";     for Dolby Atmos Home Theater OR Dolby Atmos for Headphones (auto-falls back if inactive)\r\n"
 "SpatialAtmos=0\r\n"
-"; OutputMode: Auto | HomeTheater | Headphones\r\n"
+"; OutputMode: Auto | HomeTheater | Headphones | SteamHRTF\r\n"
 ";   Auto        = automatically detects Dolby Atmos for Headphones vs Home Theater\r\n"
 ";   Headphones  = natural elevation, crisp 25ms turns, 0% height bleed, 0% center fill, 64 dynamic objects\r\n"
 ";   HomeTheater = soundbar/AVR elevation lift, height ambience bed, center fill\r\n"
-"OutputMode=Auto\r\n";
+";   SteamHRTF   = Valve Steam Audio 4.8.1 3D Binaural HRTF (free, no Dolby license required)\r\n"
+"OutputMode=Auto\r\n"
+"; Optional custom SOFA HRTF file path when using SteamHRTF (blank = built-in MIT KEMAR)\r\n"
+"SteamHRTFSofa=\r\n"
+"; 1 = MIT KEMAR diffuse-field air-shelf (+1.8 dB > 4.5 kHz, auto-off for custom SOFA)\r\n"
+"SteamHRTFAirShelf=1\r\n"
+"; Height ambience (0-200) and center fill (0-60), in percent (Home Theater only)\r\n"
+"HeightAmbience=65\r\n"
+"CenterFill=18\r\n"
+"; Optional gain trims in dB (-12 to +12) and turn smoothing in ms (0 = Auto)\r\n"
+"DynamicGainDb=0\r\n"
+"BedGainDb=0\r\n"
+"TurnSmoothingMs=0\r\n";
 
 static float clampf(float v, float lo, float hi)
 {
@@ -204,6 +218,17 @@ static void load_config(void)
     }
     atmos_set_height_gain(GetPrivateProfileIntW(L"Audio", L"HeightAmbience", 65, ini) / 100.0f);
     atmos_set_center_fill(GetPrivateProfileIntW(L"Audio", L"CenterFill", 18, ini) / 100.0f);
+    {
+        wchar_t fbuf[64] = {0};
+        GetPrivateProfileStringW(L"Audio", L"DynamicGainDb", L"0", fbuf, 64, ini);
+        atmos_set_dyn_gain_db((float)_wtof(fbuf));
+        GetPrivateProfileStringW(L"Audio", L"BedGainDb", L"0", fbuf, 64, ini);
+        atmos_set_bed_gain_db((float)_wtof(fbuf));
+        GetPrivateProfileStringW(L"Audio", L"TurnSmoothingMs", L"0", fbuf, 64, ini);
+        cfg.turn_smooth_ms = (float)_wtof(fbuf);
+        atmos_set_turn_smooth_ms(cfg.turn_smooth_ms);
+    }
+    cfg.steam_air_shelf = GetPrivateProfileIntW(L"Audio", L"SteamHRTFAirShelf", 1, ini) != 0;
     if (!cfg.hrtf_on)
         cfg.hrtf_on = cfg.spatial_atmos ? 0 : (GetPrivateProfileIntW(L"Audio", L"HRTF", 0, ini) != 0);
 
@@ -298,9 +323,12 @@ typedef struct {
     float p[6];
     float gain, fb, damp1, damp2, wet1, wet2, dry, wet_ramp;
     int zone;
+    float atmos_reverb_in[2048];
+    unsigned atmos_reverb_len;
 } Verb;
 
 static Verb *g_pending_verb;
+static Verb *g_zone_verbs[16];
 
 static int scaled(int n)
 {
@@ -384,7 +412,10 @@ static int __stdcall verb_create(DspState *st)
 
 static int __stdcall verb_release(DspState *st)
 {
-    verb_free((Verb *)st->plugindata);
+    Verb *v = (Verb *)st->plugindata;
+    if (v && v->zone > 0 && v->zone < 16 && g_zone_verbs[v->zone] == v)
+        g_zone_verbs[v->zone] = NULL;
+    verb_free(v);
     st->plugindata = NULL;
     return 0;
 }
@@ -405,8 +436,14 @@ static int __stdcall verb_read(DspState *st, float *in, float *out, unsigned len
     for (n = 0; n < len; n++) {
         const float *pi = in + (size_t)n * inch;
         float *po = out + (size_t)n * outch;
-        float L = pi[0], R = inch > 1 ? pi[1] : pi[0];
-        float x = (L + R) * v->gain, ol = 0, orr = 0;
+        float L = isfinite(pi[0]) ? pi[0] : 0.0f;
+        float R = (inch > 1 && isfinite(pi[1])) ? pi[1] : L;
+        float extra_wet = 0.0f;
+        if (n < v->atmos_reverb_len) {
+            extra_wet = v->atmos_reverb_in[n];
+            v->atmos_reverb_in[n] = 0.0f;
+        }
+        float x = (L + R + extra_wet) * v->gain, ol = 0, orr = 0;
         for (i = 0; i < NCOMB; i++) {
             ol += comb_run(&v->cl[i], x, v->fb, v->damp1, v->damp2);
             orr += comb_run(&v->cr[i], x, v->fb, v->damp1, v->damp2);
@@ -421,8 +458,12 @@ static int __stdcall verb_read(DspState *st, float *in, float *out, unsigned len
         if (outch > 1) po[1] = (orr * v->wet1 + ol * v->wet2) * v->wet_ramp + R * v->dry;
         /* FMOD 4.07: so os canais 0 e 1 passam pelo freeverb; os outros (centro, LFE,
            traseiros) sao copiados sem mudanca (memcpy antes do processreplace) */
-        for (c = 2; c < outch; c++) po[c] = c < inch ? pi[c] : 0;
+        for (c = 2; c < outch; c++) po[c] = (c < inch && isfinite(pi[c])) ? pi[c] : 0.0f;
     }
+    if (v->atmos_reverb_len > len) {
+        memset(v->atmos_reverb_in + len, 0, (size_t)(v->atmos_reverb_len - len) * sizeof(float));
+    }
+    v->atmos_reverb_len = 0;
     return 0;
 }
 
@@ -564,6 +605,7 @@ typedef struct {
     volatile float pan_level;
     float cur_gain, bed_send;
     volatile int pos_valid;
+    volatile int zone;
     float dly[HRTF_DLY_N];
     int wpos;
     float cur_dL, cur_dR;
@@ -597,6 +639,21 @@ static int __stdcall atmos_bed_dsp_read(DspState *st, float *in, float *out, uns
 static DspDesc g_atmos_bed_desc = {
     "BioShock Spatial Atmos Bed", 0x00010000, 0,
     NULL, NULL, NULL, atmos_bed_dsp_read, NULL,
+    0, NULL, NULL, NULL, NULL, 0, 0, NULL };
+
+static int __stdcall steam_master_dsp_read(DspState *st, float *in, float *out, unsigned len, int inch, int outch)
+{
+    (void)st;
+    if (in != out && len > 0 && outch > 0)
+        memcpy(out, in, (size_t)len * (size_t)outch * sizeof(float));
+    if (g_sh_ok && out && len > 0 && outch >= 2)
+        steam_hrtf_master_process(&g_sh_master, out, len, outch);
+    return 0;
+}
+
+static DspDesc g_steam_master_desc = {
+    "BioShock SteamHRTF Master", 0x00010000, 0,
+    NULL, NULL, NULL, steam_master_dsp_read, NULL,
     0, NULL, NULL, NULL, NULL, 0, 0, NULL };
 
 static int __stdcall hrtf_create(DspState *st)
@@ -659,6 +716,25 @@ static int __stdcall hrtf_dsp_read(DspState *st, float *in, float *out, unsigned
         }
         atmos_mix_source(slot_idx, in, out, len, inch, outch, sx, sy, sz, valid,
                          1.0f, &s->cur_gain, &s->bed_send);
+        /* Restore full BioShock 1 zone Freeverb wet reverb on 3D Atmos objects:
+           atmos_mix_source attenuated FMOD's dry out to ~0.08 so the dynamic object
+           carries the dry voice; feed the exact missing wet-only send (1.414 - 2*sg)
+           into this zone's Freeverb comb bank (runs next on the same FMOD mixer thread). */
+        {
+            int z = s->zone;
+            if (z > 0 && z < 16 && g_zone_verbs[z]) {
+                float wet_comp = 1.41421356f - 2.0f * s->bed_send;
+                if (wet_comp > 0.01f) {
+                    Verb *zv = g_zone_verbs[z];
+                    unsigned nmax = len < 2048 ? len : 2048;
+                    for (n = 0; n < nmax; n++) {
+                        float raw = in[(size_t)n * (size_t)inch];
+                        if (isfinite(raw)) zv->atmos_reverb_in[n] += raw * wet_comp;
+                    }
+                    if (nmax > zv->atmos_reverb_len) zv->atmos_reverb_len = nmax;
+                }
+            }
+        }
         return 0;
     }
 
@@ -684,11 +760,16 @@ static int __stdcall hrtf_dsp_read(DspState *st, float *in, float *out, unsigned
                     rx /= rl; ry /= rl; rz /= rl;
                     float ddx = s->px - lp.x, ddy = s->py - lp.y, ddz = s->pz - lp.z;
                     float dist = sqrtf(ddx * ddx + ddy * ddy + ddz * ddz);
-                    if (dist >= 25.0f) {
-                        dx_u = (ddx * rx + ddy * ry + ddz * rz) / dist;
-                        dy_u = (ddx * lu.x + ddy * lu.y + ddz * lu.z) / dist;
-                        dz_u = -(ddx * lf.x + ddy * lf.y + ddz * lf.z) / dist;
-                        blend = clampf(pan, 0.0f, 1.0f);
+                    /* Smoothstep near-field blend (12..50 UU) matching Atmos — zero hard pop at threshold! */
+                    if (dist > 1e-4f) {
+                        float t = clampf((dist - 12.0f) / 38.0f, 0.0f, 1.0f);
+                        t = t * t * (3.0f - 2.0f * t);
+                        if (t > 0.001f) {
+                            dx_u = (ddx * rx + ddy * ry + ddz * rz) / dist;
+                            dy_u = (ddx * lu.x + ddy * lu.y + ddz * lu.z) / dist;
+                            dz_u = -(ddx * lf.x + ddy * lf.y + ddz * lf.z) / dist;
+                            blend = clampf(pan * t, 0.0f, 1.0f);
+                        }
                     }
                 }
             }
@@ -703,8 +784,8 @@ static int __stdcall hrtf_dsp_read(DspState *st, float *in, float *out, unsigned
             for (n = 0; n < blk; n++) {
                 float oL = lr_blk[n * 2 + 0], oR = lr_blk[n * 2 + 1];
                 float *po = out + (size_t)(off + n) * (size_t)outch;
-                po[0] = (oL > 0.95f || oL < -0.95f) ? tanhf(oL) : oL;
-                po[1] = (oR > 0.95f || oR < -0.95f) ? tanhf(oR) : oR;
+                po[0] = steam_hrtf_soft_clip(oL, 0.88f, 0.98f);
+                po[1] = steam_hrtf_soft_clip(oR, 0.88f, 0.98f);
                 { int c; for (c = 2; c < outch; c++) po[c] = 0.0f; }
             }
             off += blk;
@@ -814,8 +895,8 @@ static int __stdcall hrtf_dsp_read(DspState *st, float *in, float *out, unsigned
         bqRx2 = bqRx1; bqRx1 = yR; bqRy2 = bqRy1; bqRy1 = oR / (gR > 0.01f ? gR : 1.0f);
 
         float *po = out + (size_t)n * (size_t)outch;
-        po[0] = (oL > 0.95f || oL < -0.95f) ? tanhf(oL) : oL;
-        po[1] = (oR > 0.95f || oR < -0.95f) ? tanhf(oR) : oR;
+        po[0] = steam_hrtf_soft_clip(oL, 0.88f, 0.98f);
+        po[1] = steam_hrtf_soft_clip(oR, 0.88f, 0.98f);
         {
             int c;
             for (c = 2; c < outch; c++) po[c] = 0.0f;
@@ -847,13 +928,24 @@ static void hrtf_init_pool(void *sys)
     } else if (cfg.hrtf_on) {
         g_sh_ok = steam_hrtf_init(&g_sh, g_sh_dir, g_rate > 8000 ? g_rate : 48000, g_sh_sofa);
         if (g_sh_ok) {
-            limit = 48;
+            if (cfg.turn_smooth_ms >= 5.0f) g_sh.turn_smooth_ms = cfg.turn_smooth_ms;
+            steam_hrtf_master_init(&g_sh_master, g_rate > 8000 ? g_rate : 48000,
+                                   cfg.steam_air_shelf && !g_sh.using_sofa);
+            limit = 64;
             if (limit > HRTF_SLOTS) limit = HRTF_SLOTS;
-            logf_("[ok] Valve Steam Audio 4.8.1 Binaural HRTF loaded (%s)", g_sh.using_sofa ? g_sh_sofa : "MIT KEMAR");
+            logf_("[ok] Valve Steam Audio 4.8.1 Binaural HRTF loaded (%s, airShelf=%d, slots=%d)",
+                  g_sh.using_sofa ? g_sh_sofa : "MIT KEMAR", g_sh_master.air_shelf_on, limit);
         }
     }
     g_pool_slots = limit;
     if (p_hrtfGetMasterCG) p_hrtfGetMasterCG(sys, &master);
+    if (g_sh_ok && master && p_createDSP && p_cgAddDSP) {
+        void *mdsp = NULL, *mconn = NULL;
+        if (p_createDSP(sys, &g_steam_master_desc, &mdsp) == 0 && mdsp &&
+            p_cgAddDSP(master, mdsp, &mconn) == 0) {
+            logf_("[ok] SteamHRTF Master air-shelf & linked stereo limiter conectado");
+        }
+    }
     EnterCriticalSection(&g_hrtf_cs);
     for (i = 0; i < limit; i++) {
         char nm[24];
@@ -911,9 +1003,11 @@ static HrtfSlot *hrtf_acquire_slot(void *ch)
     }
     if (slot) {
         if (g_atmos_on) atmos_reset_obj((int)(slot - g_hrtf));
+        if (g_sh_ok) steam_hrtf_voice_request_reset(&slot->sh_v);
         slot->bed_send = 0.70f;
         slot->ch = ch;
         slot->pos_valid = 0;
+        slot->zone = 0;
         slot->pan_level = 1.0f;
         slot->cur_gain = 0.0f;
         memset(slot->dly, 0, sizeof slot->dly);
@@ -926,11 +1020,27 @@ static HrtfSlot *hrtf_acquire_slot(void *ch)
     return slot;
 }
 
+static void **g_zgroups;
+static int g_nzones;
+
 static int __stdcall hrtf_setcg_hook(void *ch, void *grp)
 {
     if ((cfg.hrtf_on || g_atmos_on) && g_hrtf_ready && grp) {
         HrtfSlot *s = hrtf_find_slot(ch);
         if (s && s->cg && grp != s->cg && p_hrtfCgAddGroup) {
+            int z_found = 0;
+            if (g_zgroups && g_nzones > 1) {
+                int zi, zk;
+                for (zi = 0; zi < g_nzones && !z_found; zi++) {
+                    for (zk = 0; zk < 6; zk++) {
+                        if (zk != 1 && zk != 3 && g_zgroups[zi * 6 + zk] == grp) {
+                            z_found = zi;
+                            break;
+                        }
+                    }
+                }
+            }
+            s->zone = z_found;
             p_hrtfCgAddGroup(grp, s->cg);
             return 0;
         }
@@ -1254,8 +1364,6 @@ static void *hook_export(HMODULE m, const char *name, const char *label, void *h
    ChannelGroups nao agem e o jogo nao define reverb EAX. Aqui a stream que iria
    para um grupo de zona com reverb vai para o mesmo sub-grupo da zona 0 (seca). */
 typedef int (__stdcall *ChGrp_t)(void *, void *);
-static void **g_zgroups;
-static int g_nzones;
 static ChGrp_t o_setChannelGroup;
 static SndMode_t p_sndGetMode;
 static void *g_hwgroup;
@@ -1502,8 +1610,12 @@ static void setup_zone_groups(void *self)
             g_pending_verb = verb_new(p, i);
             if (!g_pending_verb) continue;
             r1 = p_createDSP(g_sys, &g_verb_desc, &dsp);
-            if (r1 == 0 && dsp) r2 = p_cgAddDSP(grp, dsp, NULL);
-            else verb_free(g_pending_verb);
+            if (r1 == 0 && dsp) {
+                r2 = p_cgAddDSP(grp, dsp, NULL);
+                if (r2 == 0 && i < 16) g_zone_verbs[i] = g_pending_verb;
+            } else {
+                verb_free(g_pending_verb);
+            }
             g_pending_verb = NULL;
             logf_("%s reverb na zona tipo %d (createDSP %d, addDSP %d)", (r1 == 0 && r2 == 0) ? "[ok]" : "ERRO:", i, r1, r2);
         }
